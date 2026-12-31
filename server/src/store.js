@@ -2,13 +2,16 @@
 // renamed, so a crash halfway never leaves a broken file.
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { sha256 } from './auth.js';
 
 const MAX_MESSAGES = 500;
 
 export class Store {
   constructor(file) {
     this.file = file;
-    this.data = { passwordHash: null, nextId: 1, messages: [], sessions: [] };
+    // Kept apart, so choosing a password while the server runs takes effect at once.
+    this.passwordFile = `${file}.password`;
+    this.data = { nextId: 1, messages: [], sessions: [] };
     mkdirSync(dirname(file), { recursive: true });
     try {
       this.data = { ...this.data, ...JSON.parse(readFileSync(file, 'utf8')) };
@@ -36,20 +39,38 @@ export class Store {
     return this.data.messages.slice(-limit).reverse();
   }
 
+  get passwordHash() {
+    try {
+      return readFileSync(this.passwordFile, 'utf8').trim() || null;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      return null;
+    }
+  }
+
   setPasswordHash(hash) {
-    this.data.passwordHash = hash;
-    this.data.sessions = []; // a new password signs every phone out
-    this.save();
+    writeFileSync(this.passwordFile, hash ?? '', { mode: 0o600 });
+  }
+
+  /** Sessions of the current password. A new password signs every phone out. */
+  sessions() {
+    const password = sha256(this.passwordHash ?? '');
+    return this.data.sessions.filter((s) => s.password === password);
   }
 
   addSession(tokenHash) {
-    this.data.sessions.push({ tokenHash, createdAt: new Date().toISOString(), device: null });
+    this.data.sessions.push({
+      tokenHash,
+      password: sha256(this.passwordHash ?? ''),
+      createdAt: new Date().toISOString(),
+      device: null,
+    });
     this.data.sessions = this.data.sessions.slice(-20);
     this.save();
   }
 
   findSession(tokenHash) {
-    return this.data.sessions.find((s) => s.tokenHash === tokenHash);
+    return this.sessions().find((s) => s.tokenHash === tokenHash);
   }
 
   removeSession(tokenHash) {
@@ -67,7 +88,7 @@ export class Store {
   }
 
   devices() {
-    return this.data.sessions.filter((s) => s.device).map((s) => s.device);
+    return this.sessions().filter((s) => s.device).map((s) => s.device);
   }
 
   forgetDevice(token) {

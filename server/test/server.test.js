@@ -112,6 +112,16 @@ test('sign-in is refused while no password is set', async () => {
   assert.equal((await call('POST', '/api/login', { password: '' })).status, 401);
 });
 
+test('a password chosen while the server runs works at once and signs phones out', async () => {
+  const old = await signIn();
+  await call('PUT', '/api/device', { token: PHONE, environment: 'sandbox' }, old);
+  new Store(store.file).setPasswordHash(hashPassword('another good password')); // another process
+  await call('POST', '/api/messages', { token: BOARD, text: 'saves the data file' });
+  assert.equal((await call('GET', '/api/messages', undefined, old)).status, 401);
+  assert.equal(store.devices().length, 0);
+  assert.equal((await call('POST', '/api/login', { password: 'another good password' })).status, 200);
+});
+
 test('guessing is blocked after five failures', async () => {
   for (let i = 0; i < 5; i++) await call('POST', '/api/login', { password: `guess ${i}` });
   assert.equal((await call('POST', '/api/login', { password: 'correct horse battery' })).status, 429);

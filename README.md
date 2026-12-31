@@ -3,7 +3,7 @@
 Button 2 on the nRF93M1 board sends a text over 4G to our own server. The server stores it and
 sends a notification to the iPhone through Apple's push service (APNs).
 
-    board --HTTPS--> button.luciddreams.eu --HTTPS--> Apple --> iPhone app
+    board --HTTPS--> messenger.as4.nl --HTTPS--> Apple --> iPhone app
 
 - `server/` Node 22 or newer, no packages to install. `npm test` runs the tests.
 - `ios/` Xcode 16 or newer, iOS 17 or later. Open `ios/Button.xcodeproj`.
@@ -35,7 +35,7 @@ Apps installed from Xcode (Debug) use Apple's `sandbox`, TestFlight and App Stor
 | `APNS_KEY_ID`, `APNS_TEAM_ID` | from the Apple Developer account |
 | `APNS_BUNDLE_ID` | `eu.luciddreams.button` |
 
-Choose the app's password with `npm run set-password` and restart the server.
+Choose the app's password with `npm run set-password` (in the container: `docker exec -it messenger node src/set-password.js`).
 Keep the `.p8` key, the board token and the password out of git and out of chats.
 
 ## On the MacBook

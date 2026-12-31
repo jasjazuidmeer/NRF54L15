@@ -86,7 +86,7 @@ export function createApp({ store, boardToken, push, log = console.log }) {
       const { password } = await readJson(req);
       guardFailures(
         req,
-        () => typeof password === 'string' && checkPassword(password, store.data.passwordHash),
+        () => typeof password === 'string' && checkPassword(password, store.passwordHash),
       );
       const token = newToken();
       store.addSession(sha256(token));

@@ -1,5 +1,5 @@
 // Run this yourself to choose the app's password: npm run set-password
-// Restart the server afterwards. Typing is hidden, and only a hash is stored.
+// It works at once and signs every phone out. Typing is hidden, and only a hash is stored.
 import { createInterface } from 'node:readline';
 import { Writable } from 'node:stream';
 import { Store } from './store.js';
@@ -17,4 +17,4 @@ if (first.length < 12 || first !== second) {
   process.exit(1);
 }
 new Store(process.env.DATA_FILE ?? 'data/button.json').setPasswordHash(hashPassword(first));
-console.log('Password set. Restart the server.');
+console.log('Password set. You can sign in now.');

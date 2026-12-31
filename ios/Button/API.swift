@@ -24,7 +24,7 @@ enum APIError: LocalizedError {
 
 /// Talks to the button server. See ../../README.md for the requests.
 struct API {
-    static let baseURL = URL(string: "https://button.luciddreams.eu")!
+    static let baseURL = URL(string: "https://messenger.as4.nl")!
 
     var token: String?
 
