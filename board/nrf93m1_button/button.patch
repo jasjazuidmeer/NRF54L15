@@ -1,26 +1,108 @@
+diff --git a/applications/93m1_at/CMakeLists.txt b/applications/93m1_at/CMakeLists.txt
+index 48cacfe..9f00a3d 100644
+--- a/applications/93m1_at/CMakeLists.txt
++++ b/applications/93m1_at/CMakeLists.txt
+@@ -24,7 +24,7 @@ target_sources(app PRIVATE
+ 
+ target_sources_ifdef(CONFIG_APP_MODEM_POWER app PRIVATE src/modules/modem_power/modem_power.c)
+ target_sources_ifdef(CONFIG_SHELL app PRIVATE src/modules/network/network_shell.c)
+-target_sources_ifdef(CONFIG_APP_CLOUD app PRIVATE src/modules/cloud/cloud.c)
++target_sources_ifdef(CONFIG_APP_CLOUD app PRIVATE src/modules/cloud/cloud.c src/modules/remote/remote.c)
+ target_sources_ifdef(CONFIG_APP_MODEM_AT_SHELL app PRIVATE src/modules/modem_at/modem_at_shell.c)
+ target_sources_ifdef(CONFIG_APP_LOCATION app PRIVATE src/modules/location/location.c)
+ target_sources_ifdef(CONFIG_APP_BATTERY app PRIVATE src/modules/battery/battery.c)
+diff --git a/applications/93m1_at/boards/nrf93m1dk_nrf54l15_cpuapp_ns.overlay b/applications/93m1_at/boards/nrf93m1dk_nrf54l15_cpuapp_ns.overlay
+index 3e0c95f..c8cb814 100644
+--- a/applications/93m1_at/boards/nrf93m1dk_nrf54l15_cpuapp_ns.overlay
++++ b/applications/93m1_at/boards/nrf93m1dk_nrf54l15_cpuapp_ns.overlay
+@@ -37,6 +37,11 @@
+ 	zephyr,mdm-reset-behavior = "toggle_on_resume", "toggle_on_recovery";
+ };
+ 
++/* A modem that hangs needs about 10 s without power. 0.5 s was not enough. Adds 10 s to a start. */
++&modem_dcdc {
++	off-on-delay-us = <10000000>;
++};
++
+ &psa_rng {
+ 	status = "okay";
+ };
 diff --git a/applications/93m1_at/prj.conf b/applications/93m1_at/prj.conf
-index 9befc57..7264412 100644
+index 9befc57..2d655ae 100644
 --- a/applications/93m1_at/prj.conf
 +++ b/applications/93m1_at/prj.conf
-@@ -15,6 +15,16 @@ CONFIG_APP_CLOUD=y
- CONFIG_APP_LOCATION=y
+@@ -12,14 +12,26 @@ CONFIG_APP_NETWORK=y
+ CONFIG_APP_MODEM_AT=y
+ CONFIG_APP_MODEM_POWER=y
+ CONFIG_APP_CLOUD=y
+-CONFIG_APP_LOCATION=y
++# The daily search only wrote the location to the log and got in the way of our own requests
++CONFIG_APP_LOCATION=n
  CONFIG_APP_BATTERY=y
  CONFIG_APP_BUTTONS=y
 +
-+# Text that Button 2 sends to nRF Cloud
++# Text that Button 2 sends along with the location, may be empty
 +CONFIG_APP_CLOUD_BUTTON_MESSAGE="Hello from my button!"
 +CONFIG_APP_CLOUD_PAYLOAD_BUFFER=256
-+# Button 2 runs five AT commands in a row, each may wait 60 + 30 s, plus 30 s for the reply
-+CONFIG_APP_CLOUD_WATCHDOG_TIMEOUT_SECONDS=540
-+CONFIG_APP_CLOUD_MSG_PROCESSING_TIMEOUT_SECONDS=510
++# Button 2 runs up to 32 AT commands in a row, most may wait 60 + 30 s
++CONFIG_APP_CLOUD_WATCHDOG_TIMEOUT_SECONDS=3030
++CONFIG_APP_CLOUD_MSG_PROCESSING_TIMEOUT_SECONDS=3000
 +# Regular sync once a day instead of every 10 minutes, to save SIM data
 +CONFIG_APP_SYNC_INTERVAL=86400
++# The server must be able to reach the board at any time, and the location search needs it too
++CONFIG_APP_MODEM_POWER_PSM=n
 +
  CONFIG_APP_MAIN_LOG_LEVEL_DBG=y
  CONFIG_APP_NETWORK_LOG_LEVEL_DBG=y
- CONFIG_APP_MODEM_AT_LOG_LEVEL_ERR=y
+-CONFIG_APP_MODEM_AT_LOG_LEVEL_ERR=y
++CONFIG_APP_MODEM_AT_LOG_LEVEL_INF=y
+ CONFIG_APP_CLOUD_LOG_LEVEL_DBG=y
+-CONFIG_APP_LOCATION_LOG_LEVEL_DBG=y
+ CONFIG_APP_BATTERY_LOG_LEVEL_DBG=y
+ CONFIG_APP_BUTTONS_LOG_LEVEL_DBG=y
+ 
+@@ -29,6 +41,7 @@ CONFIG_RESET_ON_FATAL_ERROR=n
+ CONFIG_MAIN_STACK_SIZE=8192
+ CONFIG_SYSTEM_WORKQUEUE_STACK_SIZE=4096
+ CONFIG_ZBUS=y
++CONFIG_EVENTS=y
+ CONFIG_ZBUS_MSG_SUBSCRIBER=y
+ # Every publish pins one net_buf per message subscriber until that module's thread
+ # dequeues it, and the pool is shared by all channels. A cloud request takes seconds
+@@ -60,7 +73,7 @@ CONFIG_SHELL_STACK_SIZE=4096
+ CONFIG_SHELL_WILDCARD=n
+ CONFIG_SHELL_BACKEND_SERIAL_ASYNC_RX_BUFFER_SIZE=64
+ 
+-# Networking: PPP link only for automatic connectivity management
++# Networking: PPP link for automatic connectivity management and our own connection
+ CONFIG_NETWORKING=y
+ CONFIG_NET_NATIVE=y
+ CONFIG_NET_L2_PPP=y
+@@ -69,10 +82,18 @@ CONFIG_NET_IPV4=y
+ CONFIG_NET_IPV6=n
+ # UDP is kept on so the native IP core compiles
+ CONFIG_NET_UDP=y
+-CONFIG_NET_TCP=n
+-CONFIG_NET_SOCKETS=n
+-CONFIG_NET_MAX_CONN=4
+-CONFIG_NET_MAX_CONTEXTS=4
++# One connection of our own, see src/modules/remote
++CONFIG_NET_TCP=y
++CONFIG_NET_SOCKETS=y
++CONFIG_NET_CONTEXT_RCVTIMEO=y
++CONFIG_NET_CONTEXT_SNDTIMEO=y
++CONFIG_NET_MAX_CONN=6
++CONFIG_NET_MAX_CONTEXTS=6
++CONFIG_DNS_RESOLVER=y
++CONFIG_DNS_SERVER_IP_ADDRESSES=y
++CONFIG_DNS_SERVER1="8.8.8.8"
++CONFIG_DNS_SERVER2="1.1.1.1"
++CONFIG_NET_L2_PPP_OPTION_DNS_USE=y
+ CONFIG_NET_MGMT=y
+ CONFIG_NET_MGMT_EVENT=y
+ CONFIG_NET_CONNECTION_MANAGER=y
 diff --git a/applications/93m1_at/src/main.c b/applications/93m1_at/src/main.c
-index 8f3f842..300ea83 100644
+index 8f3f842..e427d52 100644
 --- a/applications/93m1_at/src/main.c
 +++ b/applications/93m1_at/src/main.c
 @@ -387,6 +387,20 @@ static void observability_upload_request(void)
@@ -44,7 +126,21 @@ index 8f3f842..300ea83 100644
  #if defined(CONFIG_APP_LED)
  static void led_pattern_set(const struct led_msg *pattern)
  {
-@@ -502,6 +516,19 @@ static enum smf_state_result state_network_connected_run(void *obj)
+@@ -486,6 +500,13 @@ static void state_network_connected_entry(void *obj)
+ 	LOG_INF("Network connected, first sync in %d s", CONFIG_APP_SYNC_BOOT_DELAY_SECONDS);
+ 
+ 	sync_schedule(K_SECONDS(CONFIG_APP_SYNC_BOOT_DELAY_SECONDS));
++
++#if defined(CONFIG_APP_BUTTONS) && defined(HAS_CLOUD_CHAN)
++	if (cloud_take_pending_message()) {
++		LOG_INF("Sending the message from before the modem restart");
++		button_message_request();
++	}
++#endif /* CONFIG_APP_BUTTONS && HAS_CLOUD_CHAN */
+ }
+ 
+ static enum smf_state_result state_network_connected_run(void *obj)
+@@ -502,6 +523,19 @@ static enum smf_state_result state_network_connected_run(void *obj)
  		}
  	}
  
@@ -65,34 +161,120 @@ index 8f3f842..300ea83 100644
  }
  
 diff --git a/applications/93m1_at/src/modules/cloud/Kconfig.cloud b/applications/93m1_at/src/modules/cloud/Kconfig.cloud
-index 7cb5855..2628144 100644
+index 7cb5855..5d20d6b 100644
 --- a/applications/93m1_at/src/modules/cloud/Kconfig.cloud
 +++ b/applications/93m1_at/src/modules/cloud/Kconfig.cloud
-@@ -20,6 +20,19 @@ config APP_CLOUD_PAYLOAD_BUFFER
+@@ -20,6 +20,24 @@ config APP_CLOUD_PAYLOAD_BUFFER
  	help
  	  Size of buffer used to construct JSON payload sent to cloud.
  
 +config APP_CLOUD_BUTTON_MESSAGE
-+	string "Text sent to nRF Cloud when Button 2 is pressed"
++	string "Text sent along when Button 2 is pressed"
 +	default "Hello from my button!"
 +	help
-+	  Goes into a JSON string as is, so avoid double quotes and backslashes.
++	  Optional: with an empty text only the location is sent. Goes into a JSON string as is,
++	  so avoid double quotes and backslashes.
 +
-+config APP_CLOUD_NTFY_TOPIC
-+	string "ntfy.sh topic that Button 2 also posts to"
++config APP_CLOUD_SERVER_HOST
++	string "Name of our own server, which gets the messages and can ask for the location"
++	default "messenger.as4.nl"
++
++config APP_CLOUD_SERVER_TOKEN
++	string "Secret that lets the board send to our own server"
 +	default ""
 +	help
-+	  Empty turns phone notifications off. Anyone who knows the topic can read it, so set
-+	  it in ntfy_private.conf, which is kept out of git.
++	  Empty turns this off. Set it in server_private.conf, which is kept out of git. It must
++	  match BOARD_TOKEN on the server.
 +
  config APP_CLOUD_THREAD_STACK_SIZE
  	int "Thread stack size"
  	default 2048
 diff --git a/applications/93m1_at/src/modules/cloud/cloud.c b/applications/93m1_at/src/modules/cloud/cloud.c
-index 5a4d2f3..78b000c 100644
+index 5a4d2f3..aa6867b 100644
 --- a/applications/93m1_at/src/modules/cloud/cloud.c
 +++ b/applications/93m1_at/src/modules/cloud/cloud.c
-@@ -79,6 +79,82 @@ static int cloud_send_battery(int percent)
+@@ -4,15 +4,19 @@
+  * SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+  */
+ 
++#include <stdlib.h>
+ #include <string.h>
+ #include <zephyr/kernel.h>
+ #include <zephyr/logging/log.h>
++#include <zephyr/logging/log_ctrl.h>
++#include <zephyr/sys/reboot.h>
+ #include <zephyr/zbus/zbus.h>
+ #include <zephyr/task_wdt/task_wdt.h>
+ 
+ #include "app_common.h"
+ #include "modules/modem_at/modem_at.h"
+ #include "cloud.h"
++#include "isrg_root_x1.h"
+ 
+ LOG_MODULE_REGISTER(cloud, CONFIG_APP_CLOUD_LOG_LEVEL);
+ 
+@@ -48,6 +52,60 @@ CHANNEL_LIST(ADD_OBSERVERS)
+ 
+ /* Helper functions */
+ 
++/* Survives a restart, but not a power loss. Holds PENDING_MAGIC while a message must be resent. */
++#define PENDING_MAGIC 0x42544e32
++static __noinit uint32_t pending_message;
++
++#define MODEM_CHECK_INTERVAL_MS (5 * 60 * MSEC_PER_SEC)
++#define MODEM_NOT_READY_MAX_MS (10 * 60 * MSEC_PER_SEC)
++#define MODEM_CHECK_TIMEOUT_SECONDS 5
++#define MODEM_CHECK_ATTEMPTS 3
++#define LOCATION_TIMEOUT_SECONDS 75
++#define LOCATION_REUSE_MS (2 * 60 * MSEC_PER_SEC)
++#define SERVER_ATTEMPTS 2
++
++bool cloud_take_pending_message(void)
++{
++	bool pending = pending_message == PENDING_MAGIC;
++
++	/* Cleared before sending, so that a message can cause one restart at most. */
++	pending_message = 0;
++
++	return pending;
++}
++
++/*
++ * The modem sometimes stops answering every command, cause unknown, and only comes back after
++ * about 10 s without power. A restart of this chip does that, see off-on-delay-us of modem_dcdc.
++ */
++static void modem_check(bool message_waiting)
++{
++	static int64_t last_answer;
++	int err;
++
++	for (int i = 0; i < MODEM_CHECK_ATTEMPTS; i++) {
++		err = modem_at_run("AT", NULL, 0, MODEM_CHECK_TIMEOUT_SECONDS);
++		if (err == 0) {
++			last_answer = k_uptime_get();
++			return;
++		}
++		if (err == -EPERM) {
++			break;
++		}
++	}
++
++	/* The driver is still starting the modem. It gets some time to succeed on its own. */
++	if (err == -EPERM && k_uptime_get() - last_answer < MODEM_NOT_READY_MAX_MS) {
++		return;
++	}
++
++	LOG_ERR("The modem does not answer, restarting it (error: %d)", err);
++	pending_message = message_waiting ? PENDING_MAGIC : 0;
++	log_flush();
++	k_sleep(K_MSEC(200));
++	sys_reboot(SYS_REBOOT_COLD);
++}
++
+ static int cloud_send_battery(int percent)
+ {
+ 	char cmd[CONFIG_APP_CLOUD_PAYLOAD_BUFFER];
+@@ -79,6 +137,229 @@ static int cloud_send_battery(int percent)
  	return 0;
  }
  
@@ -103,6 +285,10 @@ index 5a4d2f3..78b000c 100644
 +	int len = sizeof(cmd);
 +	uint16_t coap_code;
 +	int err;
++
++	if (sizeof(CONFIG_APP_CLOUD_BUTTON_MESSAGE) == 1) {
++		return 0;
++	}
 +
 +	err = snprintk(cmd, len,
 +		       "AT%%NRFCLOUDMESSAGE="
@@ -127,47 +313,190 @@ index 5a4d2f3..78b000c 100644
 +	return 0;
 +}
 +
-+/* Sends the button text to the phone as a notification through ntfy.sh. */
-+static int cloud_send_phone_notification(void)
++/* Makes the modem check that it really talks to our server before the secret is sent. */
++static int server_tls_setup(void)
 +{
-+	static const char url[] = "https://ntfy.sh/" CONFIG_APP_CLOUD_NTFY_TOPIC;
-+	static const char text[] = CONFIG_APP_CLOUD_BUTTON_MESSAGE;
++	static const char *const cmds[] = {
++		"AT%SSLCFG=\"cacert\",1,\"isrg_x1.pem\"",
++		"AT%SSLCFG=\"seclevel\",1,1",
++		"AT%SSLCFG=\"sni\",1,1",
++		"AT%HTTPCFG=\"sslctxid\",1",
++	};
++	static bool stored;
++	char resp[64];
++	char cmd[48];
++	const char *handle;
++	int file;
++	int err;
++
++	/* Once per start is enough: the modem keeps the file, but not always the settings. */
++	if (!stored) {
++		err = modem_at_run("AT%FOPEN=\"isrg_x1.pem\",1", resp, sizeof(resp),
++				   CONFIG_APP_CLOUD_AT_TIMEOUT_SECONDS);
++		handle = err ? NULL : strstr(resp, "%FOPEN: ");
++		if (handle == NULL) {
++			LOG_ERR("Server: FOPEN, error: %d", err);
++			return -ENETUNREACH;
++		}
++		file = atoi(handle + strlen("%FOPEN: "));
++
++		snprintk(cmd, sizeof(cmd), "AT%%FWRITE=%d,%u,20", file,
++			 (unsigned int)strlen(isrg_root_x1));
++		err = modem_at_run_data(cmd, isrg_root_x1, CONFIG_APP_CLOUD_AT_TIMEOUT_SECONDS);
++
++		snprintk(cmd, sizeof(cmd), "AT%%FCLOSE=%d", file);
++		if (modem_at_run(cmd, NULL, 0, CONFIG_APP_CLOUD_AT_TIMEOUT_SECONDS) || err) {
++			LOG_ERR("Server: storing the certificate, error: %d", err);
++			return -ENETUNREACH;
++		}
++		stored = true;
++	}
++
++	for (size_t i = 0; i < ARRAY_SIZE(cmds); i++) {
++		err = modem_at_run(cmds[i], NULL, 0, CONFIG_APP_CLOUD_AT_TIMEOUT_SECONDS);
++		if (err) {
++			LOG_ERR("Server: %s, error: %d", cmds[i], err);
++			return -ENETUNREACH;
++		}
++	}
++
++	return 0;
++}
++
++/* Finds the location. Without one the message is still sent, so a failure is not an error. */
++static bool find_location(struct modem_at_location *location, bool reuse)
++{
++	/* Cells and Wi-Fi together are the most precise. The cell in use is rough, but quick. */
++	static const int methods[] = { 7, 1 };
++	static struct modem_at_location last;
++	static int64_t last_at;
++	int err = 0;
++
++	/* The button may be pressed several times in a row, that needs no new search. */
++	if (reuse && last_at != 0 && k_uptime_get() - last_at < LOCATION_REUSE_MS) {
++		*location = last;
++		return true;
++	}
++
++	for (size_t i = 0; i < ARRAY_SIZE(methods); i++) {
++		err = modem_at_locate(methods[i], location, LOCATION_TIMEOUT_SECONDS);
++		if (err == 0) {
++			/* A rough position is not worth keeping. */
++			if (i == 0) {
++				last = *location;
++				last_at = k_uptime_get();
++			}
++			return true;
++		}
++	}
++
++	LOG_WRN("Sending without a location, error: %d", err);
++	return false;
++}
++
++/* The modem handles one web request or location search at a time. */
++static K_MUTEX_DEFINE(modem_job);
++
++static int post_locked(const char *path, const char *body)
++{
++	char url[96];
 +	char cmd[32];
 +	int status = 0;
 +	int err;
 +
-+	if (sizeof(CONFIG_APP_CLOUD_NTFY_TOPIC) == 1) {
-+		return 0;
-+	}
++	snprintk(url, sizeof(url), "https://" CONFIG_APP_CLOUD_SERVER_HOST "%s", path);
 +
-+	err = modem_at_run("AT%SSLCFG=\"sni\",0,1", NULL, 0, CONFIG_APP_CLOUD_AT_TIMEOUT_SECONDS);
++	err = server_tls_setup();
 +	if (err) {
-+		LOG_ERR("ntfy: SSLCFG, error: %d", err);
-+		return -ENETUNREACH;
++		return err;
 +	}
 +
 +	snprintk(cmd, sizeof(cmd), "AT%%HTTPURL=%u,10", (unsigned int)strlen(url));
 +	err = modem_at_run_data(cmd, url, CONFIG_APP_CLOUD_AT_TIMEOUT_SECONDS);
 +	if (err) {
-+		LOG_ERR("ntfy: HTTPURL, error: %d", err);
++		LOG_ERR("Server: HTTPURL, error: %d", err);
 +		return -ENETUNREACH;
 +	}
 +
-+	snprintk(cmd, sizeof(cmd), "AT%%HTTPPOST=%u,10", (unsigned int)strlen(text));
-+	err = modem_at_run_data(cmd, text, CONFIG_APP_CLOUD_AT_TIMEOUT_SECONDS);
++	snprintk(cmd, sizeof(cmd), "AT%%HTTPPOST=%u,10", (unsigned int)strlen(body));
++	err = modem_at_run_data(cmd, body, CONFIG_APP_CLOUD_AT_TIMEOUT_SECONDS);
 +	if (err) {
-+		LOG_ERR("ntfy: HTTPPOST, error: %d", err);
++		LOG_ERR("Server: HTTPPOST, error: %d", err);
 +		return -ENETUNREACH;
 +	}
 +
 +	/* The modem reports the result only once the response is read. */
 +	err = modem_at_http_post_result(&status, CONFIG_APP_CLOUD_AT_TIMEOUT_SECONDS);
 +	if (status != 200) {
-+		LOG_ERR("ntfy: no success, error: %d, HTTP status: %d", err, status);
++		LOG_ERR("Server: no success, error: %d, HTTP status: %d", err, status);
 +		return -ENETUNREACH;
 +	}
 +
-+	LOG_INF("Phone notification accepted by ntfy: %s", text);
++	return 0;
++}
++
++int cloud_post(const char *path, const char *body)
++{
++	int err;
++
++	k_mutex_lock(&modem_job, K_FOREVER);
++	err = post_locked(path, body);
++	k_mutex_unlock(&modem_job);
++
++	return err;
++}
++
++/*
++ * Sends the button press to our own server, which notifies the phone:
++ * {"token":"...","text":"...","location":{"latitude":1.2,"longitude":3.4,"accuracy":100}}
++ * The text and the location are left out when there is none. An answer to a question of the server
++ * has "requestId":123 instead of the text. A request_id of 0 means the button was pressed.
++ */
++static int cloud_send_to_server(uint32_t request_id)
++{
++	static const char text[] = CONFIG_APP_CLOUD_BUTTON_MESSAGE;
++	static char body[sizeof(CONFIG_APP_CLOUD_SERVER_TOKEN) + sizeof(text) + 160];
++	char subject[sizeof(text) + 24] = "";
++	struct modem_at_location location;
++	char location_json[96] = "";
++	int err;
++
++	if (sizeof(CONFIG_APP_CLOUD_SERVER_TOKEN) == 1) {
++		return 0;
++	}
++
++	if (request_id != 0) {
++		snprintk(subject, sizeof(subject), ",\"requestId\":%u", request_id);
++	} else if (text[0]) {
++		snprintk(subject, sizeof(subject), ",\"text\":\"%s\"", text);
++	}
++
++	if (find_location(&location, request_id == 0)) {
++		snprintk(location_json, sizeof(location_json),
++			 ",\"location\":{\"latitude\":%s,\"longitude\":%s,\"accuracy\":%d}",
++			 location.latitude, location.longitude, location.accuracy_m);
++	}
++
++	err = snprintk(body, sizeof(body), "{\"token\":\"%s\"%s%s}", CONFIG_APP_CLOUD_SERVER_TOKEN,
++		       subject, location_json);
++	if (err < 0 || err >= (int)sizeof(body)) {
++		LOG_ERR("Server: the message does not fit");
++		return -EINVAL;
++	}
++
++	for (int i = 0; i < SERVER_ATTEMPTS; i++) {
++		/* The server repeats its own question after a restart. */
++		modem_check(request_id == 0);
++		err = post_locked("/api/messages", body);
++		if (err == 0) {
++			break;
++		}
++	}
++	if (err) {
++		return err;
++	}
++
++	LOG_INF("Message accepted by our server (%s location)", location_json[0] ? "with" : "no");
 +
 +	return 0;
 +}
@@ -175,33 +504,135 @@ index 5a4d2f3..78b000c 100644
  #if defined(CONFIG_APP_CLOUD_OBSERVABILITY)
  /*
   * Uploads the observability chunks queued on the modem. A failed heartbeat is only logged,
-@@ -194,6 +270,11 @@ static void cloud_thread(void)
+@@ -158,6 +439,7 @@ static void cloud_thread(void)
+ 	int task_wdt_id;
+ 	const struct zbus_channel *chan;
+ 	uint8_t msg_buf[MAX_MSG_SIZE];
++	int64_t last_check = 0;
+ 	const uint32_t wdt_timeout_ms =
+ 		(CONFIG_APP_CLOUD_WATCHDOG_TIMEOUT_SECONDS * MSEC_PER_SEC);
+ 	const uint32_t execution_time_ms =
+@@ -179,6 +461,10 @@ static void cloud_thread(void)
+ 
+ 		err = zbus_sub_wait_msg(&cloud, &chan, msg_buf, zbus_wait);
+ 		if (err == -ENOMSG) {
++			if (k_uptime_get() - last_check >= MODEM_CHECK_INTERVAL_MS) {
++				modem_check(false);
++				last_check = k_uptime_get();
++			}
+ 			continue;
+ 		}
+ 		if (err) {
+@@ -194,6 +480,20 @@ static void cloud_thread(void)
  				err = cloud_send_battery(msg->battery_percent);
  				cloud_request_result("battery data", err);
  				cloud_publish_done(CLOUD_BATTERY_DONE);
 +			} else if (msg->type == CLOUD_BUTTON_MESSAGE) {
++				modem_check(true);
++				k_mutex_lock(&modem_job, K_FOREVER);
++				err = cloud_send_to_server(0);
++				k_mutex_unlock(&modem_job);
++				cloud_request_result("message to our server", err);
 +				err = cloud_send_button_message();
 +				cloud_request_result("button message", err);
-+				err = cloud_send_phone_notification();
-+				cloud_request_result("phone notification", err);
++			} else if (msg->type == CLOUD_LOCATE_REQUEST) {
++				modem_check(false);
++				k_mutex_lock(&modem_job, K_FOREVER);
++				err = cloud_send_to_server(msg->request_id);
++				k_mutex_unlock(&modem_job);
++				cloud_request_result("location to our server", err);
  #if defined(CONFIG_APP_CLOUD_OBSERVABILITY)
  			} else if (msg->type == CLOUD_OBSERVABILITY_UPLOAD) {
  				err = cloud_send_observability();
 diff --git a/applications/93m1_at/src/modules/cloud/cloud.h b/applications/93m1_at/src/modules/cloud/cloud.h
-index 0e5962a..1984c17 100644
+index 0e5962a..dd95f00 100644
 --- a/applications/93m1_at/src/modules/cloud/cloud.h
 +++ b/applications/93m1_at/src/modules/cloud/cloud.h
-@@ -53,6 +53,8 @@ enum cloud_msg_type {
+@@ -53,13 +53,35 @@ enum cloud_msg_type {
  	 * unauthorized. It does not carry the outcome, which is logged by the module.
  	 */
  	CLOUD_OBSERVABILITY_DONE,
 +	/** Input: send CONFIG_APP_CLOUD_BUTTON_MESSAGE to nRF Cloud as a device message. */
 +	CLOUD_BUTTON_MESSAGE,
++	/** Input: send the location as the answer to question @ref cloud_msg.request_id. */
++	CLOUD_LOCATE_REQUEST,
  };
  
++/**
++ * @brief Whether a button message was waiting when the modem had to be restarted.
++ *
++ * Forgets the message, so the caller must send it.
++ */
++bool cloud_take_pending_message(void);
++
++/**
++ * @brief Post JSON to our own server over HTTPS, through the modem.
++ *
++ * Waits while another request or a search for the location is running.
++ *
++ * @retval 0 The server answered with success.
++ */
++int cloud_post(const char *path, const char *body);
++
  /** @brief Message published on @ref cloud_chan. */
+ struct cloud_msg {
+ 	enum cloud_msg_type type;
+ 	/** State of charge in percent. Only used by @ref CLOUD_BATTERY_SAMPLE. */
+ 	int battery_percent;
++	/** Number the server gave its question. Only used by @ref CLOUD_LOCATE_REQUEST. */
++	uint32_t request_id;
+ };
+ 
+ #ifdef __cplusplus
+diff --git a/applications/93m1_at/src/modules/cloud/isrg_root_x1.h b/applications/93m1_at/src/modules/cloud/isrg_root_x1.h
+new file mode 100644
+index 0000000..ef00451
+--- /dev/null
++++ b/applications/93m1_at/src/modules/cloud/isrg_root_x1.h
+@@ -0,0 +1,41 @@
++/*
++ * ISRG Root X1, the root certificate behind Let's Encrypt. Public information, valid until 2035.
++ * SHA-256 96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6
++ */
++#ifndef ISRG_ROOT_X1_H_
++#define ISRG_ROOT_X1_H_
++
++static const char isrg_root_x1[] =
++	"-----BEGIN CERTIFICATE-----\n"
++	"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\n"
++	"-----END CERTIFICATE-----\n";
++
++#endif /* ISRG_ROOT_X1_H_ */
 diff --git a/applications/93m1_at/src/modules/modem_at/modem_at.c b/applications/93m1_at/src/modules/modem_at/modem_at.c
-index 3d445ed..3aef07f 100644
+index 3d445ed..fda9944 100644
 --- a/applications/93m1_at/src/modules/modem_at/modem_at.c
 +++ b/applications/93m1_at/src/modules/modem_at/modem_at.c
 @@ -5,6 +5,7 @@
@@ -212,15 +643,18 @@ index 3d445ed..3aef07f 100644
  #include <string.h>
  #include <zephyr/kernel.h>
  #include <zephyr/init.h>
-@@ -36,6 +37,7 @@ struct modem_at_ctx {
+@@ -36,6 +37,10 @@ struct modem_at_ctx {
  	size_t collect_size;
  	size_t collect_len;
  	uint16_t coap_code;
 +	int http_status;
++	struct modem_at_location location;
++	bool location_found;
++	bool location_done;
  	struct urc_sub urc_subs[CONFIG_APP_MODEM_AT_URC_SUBSCRIBERS];
  	struct k_mutex urc_lock;
  };
-@@ -54,8 +56,12 @@ MODEM_CHAT_MATCHES_DEFINE(unsol_matches,
+@@ -54,8 +59,12 @@ MODEM_CHAT_MATCHES_DEFINE(unsol_matches,
  	MODEM_CHAT_MATCH("%NRFCLOUDLOCATION: ", ",", on_urc),
  	MODEM_CHAT_MATCH("%COAP: ", ",", on_coap));
  
@@ -233,7 +667,7 @@ index 3d445ed..3aef07f 100644
  	MODEM_CHAT_MATCH("+CME ERROR:", "", on_error_line),
  	MODEM_CHAT_MATCH("+CMS ERROR:", "", on_error_line));
  
-@@ -272,6 +278,106 @@ release:
+@@ -272,6 +281,195 @@ release:
  	return ret;
  }
  
@@ -337,14 +771,103 @@ index 3d445ed..3aef07f 100644
 +	return ret;
 +}
 +
++/* The server refuses the whole message if a coordinate is not a valid JSON number. */
++static bool is_json_number(const char *s)
++{
++	size_t digits;
++
++	s += (*s == '-') ? 1 : 0;
++	digits = strspn(s, "0123456789");
++	if (digits == 0) {
++		return false;
++	}
++	s += digits;
++	if (*s == '.') {
++		digits = strspn(++s, "0123456789");
++		if (digits == 0) {
++			return false;
++		}
++		s += digits;
++	}
++
++	return *s == '\0';
++}
++
++static void on_location_line(struct modem_chat *c, char **argv, uint16_t argc, void *user_data)
++{
++	struct modem_at_location *location = &at_ctx.location;
++
++	ARG_UNUSED(user_data);
++
++	/* Progress lines start with DEBUG, the result comes later. */
++	if (argc < 2 || strcmp(argv[1], "DEBUG") == 0) {
++		return;
++	}
++
++	/* %NRFCLOUDLOCATION: <lat>,<lon>,<uncertainty>,<method> */
++	if (argc >= 5 && is_json_number(argv[1]) && is_json_number(argv[2]) &&
++	    strlen(argv[1]) < sizeof(location->latitude) &&
++	    strlen(argv[2]) < sizeof(location->longitude)) {
++		strcpy(location->latitude, argv[1]);
++		strcpy(location->longitude, argv[2]);
++		location->accuracy_m = MAX(atoi(argv[3]), 0);
++		at_ctx.location_found = true;
++		LOG_INF("Location found, within %d m, method %s", location->accuracy_m, argv[4]);
++	} else {
++		LOG_WRN("No location: %s %s", argv[1], argc >= 3 ? argv[2] : "");
++	}
++
++	at_ctx.location_done = true;
++	modem_chat_script_abort(c);
++}
++
++/* Partial, because one step has to see all lines up to the result. The callback ends the script. */
++MODEM_CHAT_MATCH_DEFINE(location_match, "%NRFCLOUDLOCATION: ", ",", on_location_line);
++
++int modem_at_locate(int method, struct modem_at_location *location, uint32_t timeout_s)
++{
++	static char request[32];
++	static struct modem_chat_script_chat chats[2];
++	static struct modem_chat_match result_match;
++	int ret;
++
++	ret = k_mutex_lock(&at_ctx.run_lock,
++			   K_SECONDS(CONFIG_APP_MODEM_AT_PIPE_WAIT_TIMEOUT_SECONDS));
++	if (ret) {
++		return ret;
++	}
++
++	at_ctx.location_found = false;
++	at_ctx.location_done = false;
++	snprintk(request, sizeof(request), "AT%%NRFCLOUDLOCATION=%d,1", method);
++	result_match = location_match;
++	modem_chat_match_set_partial(&result_match, true);
++
++	modem_chat_script_chat_init(&chats[0]);
++	modem_chat_script_chat_init(&chats[1]);
++	ret = modem_chat_script_chat_set_request(&chats[0], request);
++	if (ret == 0) {
++		modem_chat_script_chat_set_response_matches(&chats[0], &ok_match, 1);
++		modem_chat_script_chat_set_response_matches(&chats[1], &result_match, 1);
++		ret = run_steps(chats, ARRAY_SIZE(chats), timeout_s);
++	}
++	if (at_ctx.location_done) {
++		ret = at_ctx.location_found ? 0 : -ENODATA;
++	}
++	*location = at_ctx.location;
++
++	k_mutex_unlock(&at_ctx.run_lock);
++	return ret;
++}
++
  static int modem_at_init(void)
  {
  	int err;
 diff --git a/applications/93m1_at/src/modules/modem_at/modem_at.h b/applications/93m1_at/src/modules/modem_at/modem_at.h
-index f81bdce..367fa5d 100644
+index f81bdce..fdaa41c 100644
 --- a/applications/93m1_at/src/modules/modem_at/modem_at.h
 +++ b/applications/93m1_at/src/modules/modem_at/modem_at.h
-@@ -52,6 +52,25 @@ int modem_at_run(const char *req, char *resp, size_t resp_size, uint32_t timeout
+@@ -52,6 +52,43 @@ int modem_at_run(const char *req, char *resp, size_t resp_size, uint32_t timeout
  int modem_at_run_coap(const char *req, char *resp, size_t resp_size, uint32_t timeout_s,
  		      uint16_t *coap_code);
  
@@ -367,6 +890,255 @@ index f81bdce..367fa5d 100644
 + */
 +int modem_at_http_post_result(int *status, uint32_t timeout_s);
 +
++/** Position found by nRF Cloud. The coordinates are JSON numbers, exactly as the modem gave them. */
++struct modem_at_location {
++	char latitude[16];
++	char longitude[16];
++	int accuracy_m;
++};
++
++/**
++ * @brief Let nRF Cloud find out where the board is, from the cells and Wi-Fi networks nearby.
++ *
++ * @param method Bitmask: 1 = the cell in use, 2 = cells nearby, 4 = Wi-Fi networks.
++ *
++ * @retval 0        @p location is filled.
++ * @retval -ENODATA No position could be determined.
++ * Other return values are the same as for modem_at_run().
++ */
++int modem_at_locate(int method, struct modem_at_location *location, uint32_t timeout_s);
++
  /**
   * @brief URC callback. argv[0] is the matched prefix, argv[1..] the arguments.
   */
+diff --git a/applications/93m1_at/src/modules/modem_power/Kconfig.modem_power b/applications/93m1_at/src/modules/modem_power/Kconfig.modem_power
+index 5977506..9619bf2 100644
+--- a/applications/93m1_at/src/modules/modem_power/Kconfig.modem_power
++++ b/applications/93m1_at/src/modules/modem_power/Kconfig.modem_power
+@@ -15,6 +15,13 @@ menuconfig APP_MODEM_POWER
+ 
+ if APP_MODEM_POWER
+ 
++config APP_MODEM_POWER_PSM
++	bool "Let the modem use Power Saving Mode"
++	default y
++	help
++	  In this mode the network cannot reach the board, and with modem firmware 1.4.1
++	  AT%NRFCLOUDLOCATION fails when it is started from it.
++
+ config APP_MODEM_POWER_PSM_TAU
+ 	string "Requested periodic TAU (T3412 extended)"
+ 	default "00101100"
+diff --git a/applications/93m1_at/src/modules/modem_power/modem_power.c b/applications/93m1_at/src/modules/modem_power/modem_power.c
+index fdb7d12..5cdb9fb 100644
+--- a/applications/93m1_at/src/modules/modem_power/modem_power.c
++++ b/applications/93m1_at/src/modules/modem_power/modem_power.c
+@@ -14,8 +14,12 @@
+ 
+ LOG_MODULE_REGISTER(modem_power, CONFIG_APP_MODEM_POWER_LOG_LEVEL);
+ 
++#if defined(CONFIG_APP_MODEM_POWER_PSM)
+ #define PSM_CMD "AT+CPSMS=1,,,\"" CONFIG_APP_MODEM_POWER_PSM_TAU "\",\"" \
+ 		CONFIG_APP_MODEM_POWER_PSM_ACTIVE_TIME "\""
++#else
++#define PSM_CMD "AT+CPSMS=0"
++#endif
+ 
+ static const char *const cmds[] = {
+ 	PSM_CMD,
+diff --git a/applications/93m1_at/src/modules/remote/remote.c b/applications/93m1_at/src/modules/remote/remote.c
+new file mode 100644
+index 0000000..6500961
+--- /dev/null
++++ b/applications/93m1_at/src/modules/remote/remote.c
+@@ -0,0 +1,190 @@
++/*
++ * Keeps one connection to our own server open, over which the server can ask where the board is.
++ *
++ * The connection runs over the PPP link and is plain HTTP. Nothing secret goes over it: the board
++ * first gives the server a random ticket over HTTPS (through the modem), opens the connection with
++ * it, and then only receives lines such as "locate 123". The answer goes out over HTTPS again.
++ */
++
++#include <stdlib.h>
++#include <string.h>
++#include <zephyr/kernel.h>
++#include <zephyr/logging/log.h>
++#include <zephyr/net/socket.h>
++#include <zephyr/zbus/zbus.h>
++#include <psa/crypto.h>
++
++#include "app_common.h"
++#include "modules/cloud/cloud.h"
++#include "modules/network/network.h"
++
++LOG_MODULE_REGISTER(remote, LOG_LEVEL_INF);
++
++#define TICKET_BYTES 16
++#define RETRY_MIN_SECONDS 10
++#define RETRY_MAX_SECONDS 600
++/* The server sends an empty line every 4 minutes. Two missed ones mean the connection is dead. */
++#define SILENCE_MAX_SECONDS 540
++#define SEND_TIMEOUT_SECONDS 20
++
++static K_EVENT_DEFINE(network_state);
++#define NETWORK_UP BIT(0)
++
++static void on_network(const struct zbus_channel *chan)
++{
++	const struct network_msg *msg = zbus_chan_const_msg(chan);
++
++	if (msg->type == NETWORK_CONNECTED) {
++		k_event_set(&network_state, NETWORK_UP);
++	} else if (msg->type == NETWORK_DISCONNECTED) {
++		k_event_set(&network_state, 0);
++	}
++}
++
++ZBUS_LISTENER_DEFINE(remote, on_network);
++ZBUS_CHAN_ADD_OBS(network_chan, remote, 0);
++
++/* Gives the server a new ticket over HTTPS. */
++static int send_ticket(char ticket[2 * TICKET_BYTES + 1])
++{
++	static char body[sizeof(CONFIG_APP_CLOUD_SERVER_TOKEN) + 2 * TICKET_BYTES + 32];
++	uint8_t random[TICKET_BYTES];
++
++	if (psa_generate_random(random, sizeof(random)) != PSA_SUCCESS) {
++		return -EIO;
++	}
++	bin2hex(random, sizeof(random), ticket, 2 * TICKET_BYTES + 1);
++	snprintk(body, sizeof(body), "{\"token\":\"%s\",\"ticket\":\"%s\"}",
++		 CONFIG_APP_CLOUD_SERVER_TOKEN, ticket);
++
++	return cloud_post("/api/board/ticket", body);
++}
++
++static int open_connection(const char *ticket)
++{
++	static const struct zsock_addrinfo hints = {
++		.ai_family = AF_INET,
++		.ai_socktype = SOCK_STREAM,
++	};
++	const struct timeval receive_timeout = { .tv_sec = SILENCE_MAX_SECONDS };
++	const struct timeval send_timeout = { .tv_sec = SEND_TIMEOUT_SECONDS };
++	struct zsock_addrinfo *address;
++	char request[192];
++	int len;
++	int sock;
++	int err;
++
++	err = zsock_getaddrinfo(CONFIG_APP_CLOUD_SERVER_HOST, "80", &hints, &address);
++	if (err) {
++		LOG_WRN("Address of the server not found: %d", err);
++		return -EHOSTUNREACH;
++	}
++
++	sock = zsock_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++	if (sock < 0) {
++		err = -errno;
++		zsock_freeaddrinfo(address);
++		return err;
++	}
++
++	zsock_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &receive_timeout, sizeof(receive_timeout));
++	zsock_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
++
++	err = zsock_connect(sock, address->ai_addr, address->ai_addrlen);
++	zsock_freeaddrinfo(address);
++
++	/* HTTP/1.0, so that the answer comes as plain lines instead of chunks. */
++	len = snprintk(request, sizeof(request),
++		       "GET /api/board/wait HTTP/1.0\r\nHost: " CONFIG_APP_CLOUD_SERVER_HOST "\r\n"
++		       "Authorization: Bearer %s\r\n\r\n", ticket);
++	if (err == 0 && zsock_send(sock, request, len, 0) == len) {
++		return sock;
++	}
++
++	err = -errno;
++	zsock_close(sock);
++	return err;
++}
++
++static void ask_for_location(const char *id)
++{
++	struct cloud_msg msg = { .type = CLOUD_LOCATE_REQUEST, .request_id = strtoul(id, NULL, 10) };
++	int err;
++
++	LOG_INF("The server asks for the location");
++	err = zbus_chan_pub(&cloud_chan, &msg, PUB_TIMEOUT);
++	if (err) {
++		LOG_ERR("zbus_chan_pub cloud_chan, error: %d", err);
++	}
++}
++
++/* Handles lines until the connection ends. Returns whether the server had accepted it. */
++static bool handle_lines(int sock)
++{
++	static const char question[] = "locate ";
++	bool accepted = false;
++	char line[64];
++	size_t len = 0;
++	char buf[64];
++
++	while (true) {
++		ssize_t count = zsock_recv(sock, buf, sizeof(buf), 0);
++
++		if (count <= 0) {
++			LOG_WRN("Connection to the server ended: %d", count < 0 ? -errno : 0);
++			return accepted;
++		}
++
++		for (ssize_t i = 0; i < count; i++) {
++			if (buf[i] != '\n') {
++				/* The rest of a long line, such as an HTTP header, is not needed. */
++				if (len < sizeof(line) - 1) {
++					line[len++] = buf[i];
++				}
++				continue;
++			}
++			line[len] = '\0';
++			len = 0;
++			if (strcmp(line, "ready") == 0) {
++				accepted = true;
++				LOG_INF("Connected, the server can ask for the location");
++			} else if (accepted && strncmp(line, question, strlen(question)) == 0) {
++				ask_for_location(line + strlen(question));
++			}
++		}
++	}
++}
++
++static void remote_thread(void)
++{
++	uint32_t delay = RETRY_MIN_SECONDS;
++	char ticket[2 * TICKET_BYTES + 1];
++
++	if (sizeof(CONFIG_APP_CLOUD_SERVER_TOKEN) == 1) {
++		return;
++	}
++
++	while (true) {
++		bool accepted = false;
++
++		k_event_wait(&network_state, NETWORK_UP, false, K_FOREVER);
++
++		if (send_ticket(ticket) == 0) {
++			int sock = open_connection(ticket);
++
++			if (sock >= 0) {
++				accepted = handle_lines(sock);
++				zsock_close(sock);
++			} else {
++				LOG_WRN("No connection to the server: %d", sock);
++			}
++		}
++
++		/* Every attempt costs about 7 kB of data, so slow down while it does not work. */
++		delay = accepted ? RETRY_MIN_SECONDS : MIN(delay * 2, RETRY_MAX_SECONDS);
++		k_sleep(K_SECONDS(delay));
++	}
++}
++
++K_THREAD_DEFINE(remote_tid, 3072, remote_thread, NULL, NULL, NULL,
++		K_LOWEST_APPLICATION_THREAD_PRIO, 0, 0);

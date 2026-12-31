@@ -17,7 +17,11 @@ All bodies are JSON. A wrong secret gives 401. Five wrong ones from one address 
 | board | `POST /api/messages` | see below | `{"ok": true, "id": 1}` |
 | app | `POST /api/login` | `{"password": "..."}` | `{"token": "<session>"}` |
 | app | `PUT /api/device` | `{"token": "<hex device token>", "environment": "sandbox"}` or `"production"` | `{"ok": true}` |
-| app | `GET /api/messages` | | `{"messages": [{"id", "text", "location", "receivedAt"}]}`, newest first |
+| app | `GET /api/messages` | | `{"messages": [{"id", "text", "location", "requested", "receivedAt"}]}`, newest first |
+| app | `POST /api/locate` | | asks the board where it is: `{"id", "status": "waiting"}`, or 503 when the board is not connected |
+| app | `GET /api/locate` | | the last question: `status` is `none`, `waiting`, `answered` (with `messageId`) or `expired` (after 3 minutes) |
+| board | `POST /api/board/ticket` | `{"token": "<board token>", "ticket": "<32 hex digits>"}` | `{"ok": true}` |
+| board | `GET /api/board/wait` | `Authorization: Bearer <ticket>` | stays open, see below |
 | app | `POST /api/logout` | | `{"ok": true}` |
 | anyone | `GET /health` | | `{"ok": true}` |
 
@@ -34,6 +38,18 @@ A message from the board:
 `text` and `location` are both optional. `accuracy` is in meters. The app gets an empty `text` or a
 `location` of `null` when the board left it out. The notification itself does not hold the location,
 so Apple's push service never sees it. The app loads it from our server and shows the map.
+
+### Asking the board where it is
+
+The server cannot reach a board on a mobile network, so the board opens a connection and keeps it
+open. The server sends `ready`, an empty line every 4 minutes and, when the app asks, `locate <id>`.
+The board looks for its location and posts a message with `"requestId": <id>` instead of a text.
+
+This connection is plain HTTP on port 80, since the board has no room for a second TLS stack. Nothing
+secret goes over it: the board first sends a random ticket over HTTPS, which opens the connection
+once. Someone who can listen in between could see or block a question, but not get the location.
+
+To test it without the app, run `docker kill --signal=USR2 messenger` on the server.
 
 Apps installed from Xcode (Debug) use Apple's `sandbox`, TestFlight and App Store use `production`.
 

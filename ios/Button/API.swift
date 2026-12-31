@@ -11,16 +11,31 @@ struct ButtonMessage: Decodable, Identifiable, Hashable {
     let id: Int
     let text: String
     let location: Location?
+    /// Sent because the app asked for it, not because the button was pressed.
+    let requested: Bool?
     let receivedAt: Date
 
     /// The text is optional, so there is always something to show.
-    var title: String { text.isEmpty ? "Button pressed" : text }
+    var title: String {
+        if !text.isEmpty { return text }
+        return requested == true ? "Location requested" : "Button pressed"
+    }
+}
+
+struct LocateStatus: Decodable {
+    enum Status: String, Decodable { case none, waiting, answered, expired }
+
+    let status: Status
+    /// The message with the location, once the board has answered.
+    let messageId: Int?
 }
 
 enum APIError: LocalizedError {
     case notSignedIn
     case wrongPassword
     case tooManyAttempts
+    case boardOffline
+    case boardSilent
     case server(Int)
 
     var errorDescription: String? {
@@ -28,6 +43,8 @@ enum APIError: LocalizedError {
         case .notSignedIn: "Please sign in again."
         case .wrongPassword: "That password isn't right."
         case .tooManyAttempts: "Too many attempts. Try again in 15 minutes."
+        case .boardOffline: "The board is off or has no connection."
+        case .boardSilent: "The board didn't answer. Try again."
         case .server(let status): "The server had a problem (\(status))."
         }
     }
@@ -53,6 +70,19 @@ struct API {
         struct Answer: Decodable { let messages: [ButtonMessage] }
         let answer: Answer = try await send("GET", "api/messages")
         return answer.messages
+    }
+
+    /// Asks the board where it is. The answer comes later, see `locateStatus()`.
+    func locate() async throws -> LocateStatus {
+        do {
+            return try await send("POST", "api/locate")
+        } catch APIError.server(503) {
+            throw APIError.boardOffline
+        }
+    }
+
+    func locateStatus() async throws -> LocateStatus {
+        try await send("GET", "api/locate")
     }
 
     func register(deviceToken: String) async throws {

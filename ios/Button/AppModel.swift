@@ -9,6 +9,7 @@ final class AppModel {
     private(set) var isSignedIn = Keychain.token != nil
     private(set) var messages: [ButtonMessage] = []
     private(set) var notificationsAllowed = true
+    private(set) var isLocating = false
     var errorText: String?
     /// The messages opened on top of the list, so at most one.
     var path: [ButtonMessage] = []
@@ -54,6 +55,27 @@ final class AppModel {
     func open(messageID: Int) async {
         await refresh()
         if let message = messages.first(where: { $0.id == messageID }) { path = [message] }
+    }
+
+    /// Asks the board where it is, waits for the answer and opens it on the map.
+    func locate() async {
+        guard isSignedIn, !isLocating else { return }
+        isLocating = true
+        defer { isLocating = false }
+        errorText = nil
+        do {
+            var status = try await api.locate()
+            while status.status == .waiting {
+                try await Task.sleep(for: .seconds(2))
+                status = try await api.locateStatus()
+            }
+            guard status.status == .answered, let id = status.messageId else {
+                throw APIError.boardSilent
+            }
+            await open(messageID: id)
+        } catch {
+            handle(error)
+        }
     }
 
     func register(deviceToken: Data) async {

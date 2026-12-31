@@ -86,6 +86,26 @@ private struct MessageList: View {
             .toolbar {
                 Button("Sign out") { Task { await model.signOut() } }
             }
+            .safeAreaInset(edge: .bottom) {
+                Button {
+                    Task { await model.locate() }
+                } label: {
+                    HStack {
+                        if model.isLocating {
+                            ProgressView()
+                            Text("Asking the board…")
+                        } else {
+                            Label("Where is the board?", systemImage: "location")
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(model.isLocating)
+                .padding()
+                .background(.bar)
+            }
         }
     }
 }
