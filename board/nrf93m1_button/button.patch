@@ -190,7 +190,7 @@ index 7cb5855..5d20d6b 100644
  	int "Thread stack size"
  	default 2048
 diff --git a/applications/93m1_at/src/modules/cloud/cloud.c b/applications/93m1_at/src/modules/cloud/cloud.c
-index 5a4d2f3..14c06ca 100644
+index 5a4d2f3..05f2c4c 100644
 --- a/applications/93m1_at/src/modules/cloud/cloud.c
 +++ b/applications/93m1_at/src/modules/cloud/cloud.c
 @@ -4,15 +4,19 @@
@@ -274,7 +274,7 @@ index 5a4d2f3..14c06ca 100644
  static int cloud_send_battery(int percent)
  {
  	char cmd[CONFIG_APP_CLOUD_PAYLOAD_BUFFER];
-@@ -79,6 +137,255 @@ static int cloud_send_battery(int percent)
+@@ -79,6 +137,266 @@ static int cloud_send_battery(int percent)
  	return 0;
  }
  
@@ -370,9 +370,21 @@ index 5a4d2f3..14c06ca 100644
 +static struct modem_at_location last_precise;
 +static int64_t last_precise_at;
 +
-+static bool locate_precise(struct modem_at_location *location)
++static bool locate(int method, struct modem_at_location *location, bool message_waiting)
 +{
-+	if (modem_at_locate(METHOD_PRECISE, location, LOCATION_TIMEOUT_SECONDS)) {
++	int err = modem_at_locate(method, location, LOCATION_TIMEOUT_SECONDS);
++
++	/* No answer at all, instead of an answer without a location: the modem may be stuck. */
++	if (err && err != -ENODATA) {
++		modem_check(message_waiting);
++	}
++
++	return err == 0;
++}
++
++static bool locate_precise(struct modem_at_location *location, bool message_waiting)
++{
++	if (!locate(METHOD_PRECISE, location, message_waiting)) {
 +		return false;
 +	}
 +	last_precise = *location;
@@ -390,8 +402,7 @@ index 5a4d2f3..14c06ca 100644
 +		return true;
 +	}
 +
-+	return locate_precise(location) ||
-+	       modem_at_locate(METHOD_ROUGH, location, LOCATION_TIMEOUT_SECONDS) == 0;
++	return locate_precise(location, true) || locate(METHOD_ROUGH, location, true);
 +}
 +
 +/* Writes ,"location":{...} or nothing. */
@@ -513,8 +524,8 @@ index 5a4d2f3..14c06ca 100644
 +	bool found;
 +	int err;
 +
-+	found = precise ? locate_precise(&location) :
-+			  modem_at_locate(METHOD_ROUGH, &location, LOCATION_TIMEOUT_SECONDS) == 0;
++	found = precise ? locate_precise(&location, false) :
++			  locate(METHOD_ROUGH, &location, false);
 +	location_to_json(location_json, sizeof(location_json), found ? &location : NULL);
 +	snprintk(body, sizeof(body), "{\"token\":\"%s\",\"id\":%u%s}", CONFIG_APP_CLOUD_SERVER_TOKEN, id,
 +		 location_json);
@@ -530,7 +541,7 @@ index 5a4d2f3..14c06ca 100644
  #if defined(CONFIG_APP_CLOUD_OBSERVABILITY)
  /*
   * Uploads the observability chunks queued on the modem. A failed heartbeat is only logged,
-@@ -158,6 +465,7 @@ static void cloud_thread(void)
+@@ -158,6 +476,7 @@ static void cloud_thread(void)
  	int task_wdt_id;
  	const struct zbus_channel *chan;
  	uint8_t msg_buf[MAX_MSG_SIZE];
@@ -538,7 +549,7 @@ index 5a4d2f3..14c06ca 100644
  	const uint32_t wdt_timeout_ms =
  		(CONFIG_APP_CLOUD_WATCHDOG_TIMEOUT_SECONDS * MSEC_PER_SEC);
  	const uint32_t execution_time_ms =
-@@ -179,6 +487,10 @@ static void cloud_thread(void)
+@@ -179,6 +498,10 @@ static void cloud_thread(void)
  
  		err = zbus_sub_wait_msg(&cloud, &chan, msg_buf, zbus_wait);
  		if (err == -ENOMSG) {
@@ -549,7 +560,7 @@ index 5a4d2f3..14c06ca 100644
  			continue;
  		}
  		if (err) {
-@@ -194,6 +506,20 @@ static void cloud_thread(void)
+@@ -194,6 +517,20 @@ static void cloud_thread(void)
  				err = cloud_send_battery(msg->battery_percent);
  				cloud_request_result("battery data", err);
  				cloud_publish_done(CLOUD_BATTERY_DONE);
@@ -976,10 +987,10 @@ index fdb7d12..5cdb9fb 100644
  	PSM_CMD,
 diff --git a/applications/93m1_at/src/modules/remote/remote.c b/applications/93m1_at/src/modules/remote/remote.c
 new file mode 100644
-index 0000000..e0af0ea
+index 0000000..439aa51
 --- /dev/null
 +++ b/applications/93m1_at/src/modules/remote/remote.c
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,212 @@
 +/*
 + * Keeps one connection to our own server open, over which the server can ask where the board is.
 + *
@@ -1009,22 +1020,37 @@ index 0000000..e0af0ea
 +#define SILENCE_MAX_SECONDS 540
 +#define SEND_TIMEOUT_SECONDS 20
 +
-+static K_EVENT_DEFINE(network_state);
++static K_EVENT_DEFINE(state);
 +#define NETWORK_UP BIT(0)
++/* The modem has talked to nRF Cloud. Before that it cannot find a location. */
++#define CLOUD_READY BIT(1)
 +
 +static void on_network(const struct zbus_channel *chan)
 +{
 +	const struct network_msg *msg = zbus_chan_const_msg(chan);
 +
 +	if (msg->type == NETWORK_CONNECTED) {
-+		k_event_set(&network_state, NETWORK_UP);
++		k_event_post(&state, NETWORK_UP);
 +	} else if (msg->type == NETWORK_DISCONNECTED) {
-+		k_event_set(&network_state, 0);
++		k_event_clear(&state, NETWORK_UP);
 +	}
 +}
 +
 +ZBUS_LISTENER_DEFINE(remote, on_network);
 +ZBUS_CHAN_ADD_OBS(network_chan, remote, 0);
++
++static void on_cloud(const struct zbus_channel *chan)
++{
++	const struct cloud_msg *msg = zbus_chan_const_msg(chan);
++
++	/* The last step of the first sync, published whether it succeeded or not. */
++	if (msg->type == CLOUD_OBSERVABILITY_DONE) {
++		k_event_post(&state, CLOUD_READY);
++	}
++}
++
++ZBUS_LISTENER_DEFINE(remote_cloud, on_cloud);
++ZBUS_CHAN_ADD_OBS(cloud_chan, remote_cloud, 0);
 +
 +/* Gives the server a new ticket over HTTPS. */
 +static int send_ticket(char ticket[2 * TICKET_BYTES + 1])
@@ -1156,7 +1182,7 @@ index 0000000..e0af0ea
 +	while (true) {
 +		bool accepted = false;
 +
-+		k_event_wait(&network_state, NETWORK_UP, false, K_FOREVER);
++		k_event_wait_all(&state, NETWORK_UP | CLOUD_READY, false, K_FOREVER);
 +
 +		if (send_ticket(ticket) == 0) {
 +			int sock = open_connection(ticket);
