@@ -1,0 +1,372 @@
+diff --git a/applications/93m1_at/prj.conf b/applications/93m1_at/prj.conf
+index 9befc57..7264412 100644
+--- a/applications/93m1_at/prj.conf
++++ b/applications/93m1_at/prj.conf
+@@ -15,6 +15,16 @@ CONFIG_APP_CLOUD=y
+ CONFIG_APP_LOCATION=y
+ CONFIG_APP_BATTERY=y
+ CONFIG_APP_BUTTONS=y
++
++# Text that Button 2 sends to nRF Cloud
++CONFIG_APP_CLOUD_BUTTON_MESSAGE="Hello from my button!"
++CONFIG_APP_CLOUD_PAYLOAD_BUFFER=256
++# Button 2 runs five AT commands in a row, each may wait 60 + 30 s, plus 30 s for the reply
++CONFIG_APP_CLOUD_WATCHDOG_TIMEOUT_SECONDS=540
++CONFIG_APP_CLOUD_MSG_PROCESSING_TIMEOUT_SECONDS=510
++# Regular sync once a day instead of every 10 minutes, to save SIM data
++CONFIG_APP_SYNC_INTERVAL=86400
++
+ CONFIG_APP_MAIN_LOG_LEVEL_DBG=y
+ CONFIG_APP_NETWORK_LOG_LEVEL_DBG=y
+ CONFIG_APP_MODEM_AT_LOG_LEVEL_ERR=y
+diff --git a/applications/93m1_at/src/main.c b/applications/93m1_at/src/main.c
+index 8f3f842..300ea83 100644
+--- a/applications/93m1_at/src/main.c
++++ b/applications/93m1_at/src/main.c
+@@ -387,6 +387,20 @@ static void observability_upload_request(void)
+ }
+ #endif /* CONFIG_APP_CLOUD_OBSERVABILITY */
+ 
++#if defined(CONFIG_APP_BUTTONS) && defined(HAS_CLOUD_CHAN)
++static void button_message_request(void)
++{
++	struct cloud_msg msg = { .type = CLOUD_BUTTON_MESSAGE };
++	int err;
++
++	err = zbus_chan_pub(&cloud_chan, &msg, PUB_TIMEOUT);
++	if (err) {
++		LOG_ERR("zbus_chan_pub cloud_chan, error: %d", err);
++		FATAL_ERROR();
++	}
++}
++#endif /* CONFIG_APP_BUTTONS && HAS_CLOUD_CHAN */
++
+ #if defined(CONFIG_APP_LED)
+ static void led_pattern_set(const struct led_msg *pattern)
+ {
+@@ -502,6 +516,19 @@ static enum smf_state_result state_network_connected_run(void *obj)
+ 		}
+ 	}
+ 
++#if defined(CONFIG_APP_BUTTONS) && defined(HAS_CLOUD_CHAN)
++	if (state_object->chan == &button_chan) {
++		const struct button_msg *msg = (const struct button_msg *)state_object->msg_buf;
++
++		if (msg->type == BUTTON_2) {
++			LOG_INF("Button 2: sending message");
++			button_message_request();
++
++			return SMF_EVENT_HANDLED;
++		}
++	}
++#endif /* CONFIG_APP_BUTTONS && HAS_CLOUD_CHAN */
++
+ 	return SMF_EVENT_PROPAGATE;
+ }
+ 
+diff --git a/applications/93m1_at/src/modules/cloud/Kconfig.cloud b/applications/93m1_at/src/modules/cloud/Kconfig.cloud
+index 7cb5855..2628144 100644
+--- a/applications/93m1_at/src/modules/cloud/Kconfig.cloud
++++ b/applications/93m1_at/src/modules/cloud/Kconfig.cloud
+@@ -20,6 +20,19 @@ config APP_CLOUD_PAYLOAD_BUFFER
+ 	help
+ 	  Size of buffer used to construct JSON payload sent to cloud.
+ 
++config APP_CLOUD_BUTTON_MESSAGE
++	string "Text sent to nRF Cloud when Button 2 is pressed"
++	default "Hello from my button!"
++	help
++	  Goes into a JSON string as is, so avoid double quotes and backslashes.
++
++config APP_CLOUD_NTFY_TOPIC
++	string "ntfy.sh topic that Button 2 also posts to"
++	default ""
++	help
++	  Empty turns phone notifications off. Anyone who knows the topic can read it, so set
++	  it in ntfy_private.conf, which is kept out of git.
++
+ config APP_CLOUD_THREAD_STACK_SIZE
+ 	int "Thread stack size"
+ 	default 2048
+diff --git a/applications/93m1_at/src/modules/cloud/cloud.c b/applications/93m1_at/src/modules/cloud/cloud.c
+index 5a4d2f3..78b000c 100644
+--- a/applications/93m1_at/src/modules/cloud/cloud.c
++++ b/applications/93m1_at/src/modules/cloud/cloud.c
+@@ -79,6 +79,82 @@ static int cloud_send_battery(int percent)
+ 	return 0;
+ }
+ 
++/* Sends the fixed text from CONFIG_APP_CLOUD_BUTTON_MESSAGE, triggered by Button 2. */
++static int cloud_send_button_message(void)
++{
++	char cmd[CONFIG_APP_CLOUD_PAYLOAD_BUFFER];
++	int len = sizeof(cmd);
++	uint16_t coap_code;
++	int err;
++
++	err = snprintk(cmd, len,
++		       "AT%%NRFCLOUDMESSAGE="
++		       "{\"appId\":\"BUTTON\",\"messageType\":\"DATA\",\"data\":\"%s\"}",
++		       CONFIG_APP_CLOUD_BUTTON_MESSAGE);
++	if ((err < 0) || (err >= len)) {
++		LOG_ERR("Button message does not fit in CONFIG_APP_CLOUD_PAYLOAD_BUFFER");
++		return -EINVAL;
++	}
++
++	err = modem_at_run_coap(cmd, NULL, 0, CONFIG_APP_CLOUD_AT_TIMEOUT_SECONDS, &coap_code);
++	if (err) {
++		if (coap_code == MODEM_AT_COAP_UNAUTHORIZED) {
++			return -EACCES;
++		}
++		LOG_ERR("modem_at_run_coap, error: %d, CoAP code: %u", err, coap_code);
++		return -ENETUNREACH;
++	}
++
++	LOG_INF("Button message sent: %s", CONFIG_APP_CLOUD_BUTTON_MESSAGE);
++
++	return 0;
++}
++
++/* Sends the button text to the phone as a notification through ntfy.sh. */
++static int cloud_send_phone_notification(void)
++{
++	static const char url[] = "https://ntfy.sh/" CONFIG_APP_CLOUD_NTFY_TOPIC;
++	static const char text[] = CONFIG_APP_CLOUD_BUTTON_MESSAGE;
++	char cmd[32];
++	int status = 0;
++	int err;
++
++	if (sizeof(CONFIG_APP_CLOUD_NTFY_TOPIC) == 1) {
++		return 0;
++	}
++
++	err = modem_at_run("AT%SSLCFG=\"sni\",0,1", NULL, 0, CONFIG_APP_CLOUD_AT_TIMEOUT_SECONDS);
++	if (err) {
++		LOG_ERR("ntfy: SSLCFG, error: %d", err);
++		return -ENETUNREACH;
++	}
++
++	snprintk(cmd, sizeof(cmd), "AT%%HTTPURL=%u,10", (unsigned int)strlen(url));
++	err = modem_at_run_data(cmd, url, CONFIG_APP_CLOUD_AT_TIMEOUT_SECONDS);
++	if (err) {
++		LOG_ERR("ntfy: HTTPURL, error: %d", err);
++		return -ENETUNREACH;
++	}
++
++	snprintk(cmd, sizeof(cmd), "AT%%HTTPPOST=%u,10", (unsigned int)strlen(text));
++	err = modem_at_run_data(cmd, text, CONFIG_APP_CLOUD_AT_TIMEOUT_SECONDS);
++	if (err) {
++		LOG_ERR("ntfy: HTTPPOST, error: %d", err);
++		return -ENETUNREACH;
++	}
++
++	/* The modem reports the result only once the response is read. */
++	err = modem_at_http_post_result(&status, CONFIG_APP_CLOUD_AT_TIMEOUT_SECONDS);
++	if (status != 200) {
++		LOG_ERR("ntfy: no success, error: %d, HTTP status: %d", err, status);
++		return -ENETUNREACH;
++	}
++
++	LOG_INF("Phone notification accepted by ntfy: %s", text);
++
++	return 0;
++}
++
+ #if defined(CONFIG_APP_CLOUD_OBSERVABILITY)
+ /*
+  * Uploads the observability chunks queued on the modem. A failed heartbeat is only logged,
+@@ -194,6 +270,11 @@ static void cloud_thread(void)
+ 				err = cloud_send_battery(msg->battery_percent);
+ 				cloud_request_result("battery data", err);
+ 				cloud_publish_done(CLOUD_BATTERY_DONE);
++			} else if (msg->type == CLOUD_BUTTON_MESSAGE) {
++				err = cloud_send_button_message();
++				cloud_request_result("button message", err);
++				err = cloud_send_phone_notification();
++				cloud_request_result("phone notification", err);
+ #if defined(CONFIG_APP_CLOUD_OBSERVABILITY)
+ 			} else if (msg->type == CLOUD_OBSERVABILITY_UPLOAD) {
+ 				err = cloud_send_observability();
+diff --git a/applications/93m1_at/src/modules/cloud/cloud.h b/applications/93m1_at/src/modules/cloud/cloud.h
+index 0e5962a..1984c17 100644
+--- a/applications/93m1_at/src/modules/cloud/cloud.h
++++ b/applications/93m1_at/src/modules/cloud/cloud.h
+@@ -53,6 +53,8 @@ enum cloud_msg_type {
+ 	 * unauthorized. It does not carry the outcome, which is logged by the module.
+ 	 */
+ 	CLOUD_OBSERVABILITY_DONE,
++	/** Input: send CONFIG_APP_CLOUD_BUTTON_MESSAGE to nRF Cloud as a device message. */
++	CLOUD_BUTTON_MESSAGE,
+ };
+ 
+ /** @brief Message published on @ref cloud_chan. */
+diff --git a/applications/93m1_at/src/modules/modem_at/modem_at.c b/applications/93m1_at/src/modules/modem_at/modem_at.c
+index 3d445ed..3aef07f 100644
+--- a/applications/93m1_at/src/modules/modem_at/modem_at.c
++++ b/applications/93m1_at/src/modules/modem_at/modem_at.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <zephyr/kernel.h>
+ #include <zephyr/init.h>
+@@ -36,6 +37,7 @@ struct modem_at_ctx {
+ 	size_t collect_size;
+ 	size_t collect_len;
+ 	uint16_t coap_code;
++	int http_status;
+ 	struct urc_sub urc_subs[CONFIG_APP_MODEM_AT_URC_SUBSCRIBERS];
+ 	struct k_mutex urc_lock;
+ };
+@@ -54,8 +56,12 @@ MODEM_CHAT_MATCHES_DEFINE(unsol_matches,
+ 	MODEM_CHAT_MATCH("%NRFCLOUDLOCATION: ", ",", on_urc),
+ 	MODEM_CHAT_MATCH("%COAP: ", ",", on_coap));
+ 
++MODEM_CHAT_MATCH_DEFINE(connect_match, "CONNECT", "", NULL);
++MODEM_CHAT_MATCH_DEFINE(ok_match, "OK", "", NULL);
++
+ MODEM_CHAT_MATCHES_DEFINE(script_abort_matches,
+ 	MODEM_CHAT_MATCH("ERROR", "", NULL),
++	MODEM_CHAT_MATCH("%HTTP ERROR: ", "", on_error_line),
+ 	MODEM_CHAT_MATCH("+CME ERROR:", "", on_error_line),
+ 	MODEM_CHAT_MATCH("+CMS ERROR:", "", on_error_line));
+ 
+@@ -272,6 +278,106 @@ release:
+ 	return ret;
+ }
+ 
++/* Runs a script of its own steps on the user pipe. Caller fills the steps under run_lock. */
++static int run_steps(const struct modem_chat_script_chat *chats, size_t count, uint32_t timeout_s)
++{
++	static struct modem_chat_script script;
++	int ret;
++
++	ret = modem_at_user_pipe_claim(&at_ctx.chat,
++				       K_SECONDS(CONFIG_APP_MODEM_AT_PIPE_WAIT_TIMEOUT_SECONDS));
++	if (ret < 0) {
++		return ret;
++	}
++
++	script.name = "at_steps_script";
++	script.script_chats = chats;
++	script.script_chats_size = count;
++	script.abort_matches = script_abort_matches;
++	script.abort_matches_size = ARRAY_SIZE(script_abort_matches);
++	script.callback = NULL;
++	script.timeout = timeout_s;
++
++	ret = modem_chat_run_script(&at_ctx.chat, &script);
++	modem_at_user_pipe_release();
++
++	return ret;
++}
++
++int modem_at_run_data(const char *req, const char *data, uint32_t timeout_s)
++{
++	static struct modem_chat_script_chat chats[2];
++	int ret;
++
++	if (req == NULL || data == NULL) {
++		return -EINVAL;
++	}
++
++	ret = k_mutex_lock(&at_ctx.run_lock,
++			   K_SECONDS(CONFIG_APP_MODEM_AT_PIPE_WAIT_TIMEOUT_SECONDS));
++	if (ret) {
++		return ret;
++	}
++
++	modem_chat_script_chat_init(&chats[0]);
++	modem_chat_script_chat_init(&chats[1]);
++	ret = modem_chat_script_chat_set_request(&chats[0], req);
++	if (ret == 0) {
++		ret = modem_chat_script_chat_set_request(&chats[1], data);
++	}
++	if (ret == 0) {
++		modem_chat_script_chat_set_response_matches(&chats[0], &connect_match, 1);
++		modem_chat_script_chat_set_response_matches(&chats[1], &ok_match, 1);
++		ret = run_steps(chats, ARRAY_SIZE(chats), timeout_s);
++	}
++
++	k_mutex_unlock(&at_ctx.run_lock);
++	return ret;
++}
++
++static void on_http_post(struct modem_chat *c, char **argv, uint16_t argc, void *user_data)
++{
++	ARG_UNUSED(c);
++	ARG_UNUSED(user_data);
++
++	/* %HTTPPOST: <err>,<status>[,<length>] */
++	if (argc >= 3) {
++		at_ctx.http_status = atoi(argv[2]);
++	}
++}
++
++MODEM_CHAT_MATCH_DEFINE(http_post_match, "%HTTPPOST: ", ",", on_http_post);
++
++int modem_at_http_post_result(int *status, uint32_t timeout_s)
++{
++	static struct modem_chat_script_chat chats[2];
++	int ret;
++
++	ret = k_mutex_lock(&at_ctx.run_lock,
++			   K_SECONDS(CONFIG_APP_MODEM_AT_PIPE_WAIT_TIMEOUT_SECONDS));
++	if (ret) {
++		return ret;
++	}
++
++	at_ctx.http_status = 0;
++
++	/* The status line comes before the response body and is repeated after it. Wait for both,
++	 * since the pipe drops whatever arrives once it is released.
++	 */
++	modem_chat_script_chat_init(&chats[0]);
++	modem_chat_script_chat_init(&chats[1]);
++	ret = modem_chat_script_chat_set_request(&chats[0], "AT%HTTPREAD");
++	if (ret == 0) {
++		modem_chat_script_chat_set_response_matches(&chats[0], &http_post_match, 1);
++		modem_chat_script_chat_set_response_matches(&chats[1], &http_post_match, 1);
++		ret = run_steps(chats, ARRAY_SIZE(chats), timeout_s);
++	}
++	*status = at_ctx.http_status;
++
++	k_mutex_unlock(&at_ctx.run_lock);
++	return ret;
++}
++
+ static int modem_at_init(void)
+ {
+ 	int err;
+diff --git a/applications/93m1_at/src/modules/modem_at/modem_at.h b/applications/93m1_at/src/modules/modem_at/modem_at.h
+index f81bdce..367fa5d 100644
+--- a/applications/93m1_at/src/modules/modem_at/modem_at.h
++++ b/applications/93m1_at/src/modules/modem_at/modem_at.h
+@@ -52,6 +52,25 @@ int modem_at_run(const char *req, char *resp, size_t resp_size, uint32_t timeout
+ int modem_at_run_coap(const char *req, char *resp, size_t resp_size, uint32_t timeout_s,
+ 		      uint16_t *coap_code);
+ 
++/**
++ * @brief Run an AT command that makes the modem ask for data with CONNECT, such as %HTTPURL.
++ *
++ * Sends @p req, waits for CONNECT, sends @p data and waits for OK. The length given in
++ * @p req must be strlen(data).
++ *
++ * Return values are the same as for modem_at_run().
++ */
++int modem_at_run_data(const char *req, const char *data, uint32_t timeout_s);
++
++/**
++ * @brief Read the response to an AT%HTTPPOST request and get its HTTP status.
++ *
++ * @param status Set to the HTTP status, or 0 if none arrived. The body is discarded.
++ *
++ * Return values are the same as for modem_at_run().
++ */
++int modem_at_http_post_result(int *status, uint32_t timeout_s);
++
+ /**
+  * @brief URC callback. argv[0] is the matched prefix, argv[1..] the arguments.
+  */

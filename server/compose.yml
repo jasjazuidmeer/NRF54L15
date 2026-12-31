@@ -1,0 +1,18 @@
+# Reachable only from the server itself; nginx puts https in front.
+services:
+  button:
+    build: .
+    container_name: button-server
+    restart: unless-stopped
+    ports: ["127.0.0.1:8095:8095"]
+    env_file: .env
+    volumes:
+      - data:/data
+      - ./keys:/keys:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    logging: { driver: json-file, options: { max-size: "5m", max-file: "2" } }
+volumes:
+  data:
