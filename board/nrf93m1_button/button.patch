@@ -190,7 +190,7 @@ index 7cb5855..5d20d6b 100644
  	int "Thread stack size"
  	default 2048
 diff --git a/applications/93m1_at/src/modules/cloud/cloud.c b/applications/93m1_at/src/modules/cloud/cloud.c
-index 5a4d2f3..aa6867b 100644
+index 5a4d2f3..14c06ca 100644
 --- a/applications/93m1_at/src/modules/cloud/cloud.c
 +++ b/applications/93m1_at/src/modules/cloud/cloud.c
 @@ -4,15 +4,19 @@
@@ -274,7 +274,7 @@ index 5a4d2f3..aa6867b 100644
  static int cloud_send_battery(int percent)
  {
  	char cmd[CONFIG_APP_CLOUD_PAYLOAD_BUFFER];
-@@ -79,6 +137,229 @@ static int cloud_send_battery(int percent)
+@@ -79,6 +137,255 @@ static int cloud_send_battery(int percent)
  	return 0;
  }
  
@@ -363,35 +363,46 @@ index 5a4d2f3..aa6867b 100644
 +	return 0;
 +}
 +
-+/* Finds the location. Without one the message is still sent, so a failure is not an error. */
-+static bool find_location(struct modem_at_location *location, bool reuse)
-+{
-+	/* Cells and Wi-Fi together are the most precise. The cell in use is rough, but quick. */
-+	static const int methods[] = { 7, 1 };
-+	static struct modem_at_location last;
-+	static int64_t last_at;
-+	int err = 0;
++/* Bitmasks for AT%NRFCLOUDLOCATION. Rough: the cell in use. Precise: all cells and Wi-Fi nearby. */
++#define METHOD_ROUGH 1
++#define METHOD_PRECISE 7
 +
++static struct modem_at_location last_precise;
++static int64_t last_precise_at;
++
++static bool locate_precise(struct modem_at_location *location)
++{
++	if (modem_at_locate(METHOD_PRECISE, location, LOCATION_TIMEOUT_SECONDS)) {
++		return false;
++	}
++	last_precise = *location;
++	last_precise_at = k_uptime_get();
++
++	return true;
++}
++
++/* The best location for a press of the button. False means it has to go without one. */
++static bool locate_for_message(struct modem_at_location *location)
++{
 +	/* The button may be pressed several times in a row, that needs no new search. */
-+	if (reuse && last_at != 0 && k_uptime_get() - last_at < LOCATION_REUSE_MS) {
-+		*location = last;
++	if (last_precise_at != 0 && k_uptime_get() - last_precise_at < LOCATION_REUSE_MS) {
++		*location = last_precise;
 +		return true;
 +	}
 +
-+	for (size_t i = 0; i < ARRAY_SIZE(methods); i++) {
-+		err = modem_at_locate(methods[i], location, LOCATION_TIMEOUT_SECONDS);
-+		if (err == 0) {
-+			/* A rough position is not worth keeping. */
-+			if (i == 0) {
-+				last = *location;
-+				last_at = k_uptime_get();
-+			}
-+			return true;
-+		}
-+	}
++	return locate_precise(location) ||
++	       modem_at_locate(METHOD_ROUGH, location, LOCATION_TIMEOUT_SECONDS) == 0;
++}
 +
-+	LOG_WRN("Sending without a location, error: %d", err);
-+	return false;
++/* Writes ,"location":{...} or nothing. */
++static void location_to_json(char *buf, size_t size, const struct modem_at_location *location)
++{
++	buf[0] = '\0';
++	if (location != NULL) {
++		snprintk(buf, size,
++			 ",\"location\":{\"latitude\":%s,\"longitude\":%s,\"accuracy\":%d}",
++			 location->latitude, location->longitude, location->accuracy_m);
++	}
 +}
 +
 +/* The modem handles one web request or location search at a time. */
@@ -449,44 +460,36 @@ index 5a4d2f3..aa6867b 100644
 +/*
 + * Sends the button press to our own server, which notifies the phone:
 + * {"token":"...","text":"...","location":{"latitude":1.2,"longitude":3.4,"accuracy":100}}
-+ * The text and the location are left out when there is none. An answer to a question of the server
-+ * has "requestId":123 instead of the text. A request_id of 0 means the button was pressed.
++ * The text and the location are left out when there is none.
 + */
-+static int cloud_send_to_server(uint32_t request_id)
++static int cloud_send_to_server(void)
 +{
 +	static const char text[] = CONFIG_APP_CLOUD_BUTTON_MESSAGE;
-+	static char body[sizeof(CONFIG_APP_CLOUD_SERVER_TOKEN) + sizeof(text) + 160];
-+	char subject[sizeof(text) + 24] = "";
++	static char body[sizeof(CONFIG_APP_CLOUD_SERVER_TOKEN) + sizeof(text) + 192];
++	char text_json[sizeof(text) + 16] = "";
 +	struct modem_at_location location;
-+	char location_json[96] = "";
++	char location_json[128];
 +	int err;
 +
 +	if (sizeof(CONFIG_APP_CLOUD_SERVER_TOKEN) == 1) {
 +		return 0;
 +	}
 +
-+	if (request_id != 0) {
-+		snprintk(subject, sizeof(subject), ",\"requestId\":%u", request_id);
-+	} else if (text[0]) {
-+		snprintk(subject, sizeof(subject), ",\"text\":\"%s\"", text);
++	if (text[0]) {
++		snprintk(text_json, sizeof(text_json), ",\"text\":\"%s\"", text);
 +	}
-+
-+	if (find_location(&location, request_id == 0)) {
-+		snprintk(location_json, sizeof(location_json),
-+			 ",\"location\":{\"latitude\":%s,\"longitude\":%s,\"accuracy\":%d}",
-+			 location.latitude, location.longitude, location.accuracy_m);
-+	}
++	location_to_json(location_json, sizeof(location_json),
++			 locate_for_message(&location) ? &location : NULL);
 +
 +	err = snprintk(body, sizeof(body), "{\"token\":\"%s\"%s%s}", CONFIG_APP_CLOUD_SERVER_TOKEN,
-+		       subject, location_json);
++		       text_json, location_json);
 +	if (err < 0 || err >= (int)sizeof(body)) {
 +		LOG_ERR("Server: the message does not fit");
 +		return -EINVAL;
 +	}
 +
 +	for (int i = 0; i < SERVER_ATTEMPTS; i++) {
-+		/* The server repeats its own question after a restart. */
-+		modem_check(request_id == 0);
++		modem_check(true);
 +		err = post_locked("/api/messages", body);
 +		if (err == 0) {
 +			break;
@@ -501,10 +504,33 @@ index 5a4d2f3..aa6867b 100644
 +	return 0;
 +}
 +
++/* Answers a question of our server. Without a location it hears that nothing was found. */
++static int cloud_answer_question(uint32_t id, bool precise)
++{
++	static char body[sizeof(CONFIG_APP_CLOUD_SERVER_TOKEN) + 192];
++	struct modem_at_location location;
++	char location_json[128];
++	bool found;
++	int err;
++
++	found = precise ? locate_precise(&location) :
++			  modem_at_locate(METHOD_ROUGH, &location, LOCATION_TIMEOUT_SECONDS) == 0;
++	location_to_json(location_json, sizeof(location_json), found ? &location : NULL);
++	snprintk(body, sizeof(body), "{\"token\":\"%s\",\"id\":%u%s}", CONFIG_APP_CLOUD_SERVER_TOKEN, id,
++		 location_json);
++
++	err = post_locked("/api/location", body);
++	if (err == 0) {
++		LOG_INF("Question answered (%s location)", found ? "with" : "no");
++	}
++
++	return err;
++}
++
  #if defined(CONFIG_APP_CLOUD_OBSERVABILITY)
  /*
   * Uploads the observability chunks queued on the modem. A failed heartbeat is only logged,
-@@ -158,6 +439,7 @@ static void cloud_thread(void)
+@@ -158,6 +465,7 @@ static void cloud_thread(void)
  	int task_wdt_id;
  	const struct zbus_channel *chan;
  	uint8_t msg_buf[MAX_MSG_SIZE];
@@ -512,7 +538,7 @@ index 5a4d2f3..aa6867b 100644
  	const uint32_t wdt_timeout_ms =
  		(CONFIG_APP_CLOUD_WATCHDOG_TIMEOUT_SECONDS * MSEC_PER_SEC);
  	const uint32_t execution_time_ms =
-@@ -179,6 +461,10 @@ static void cloud_thread(void)
+@@ -179,6 +487,10 @@ static void cloud_thread(void)
  
  		err = zbus_sub_wait_msg(&cloud, &chan, msg_buf, zbus_wait);
  		if (err == -ENOMSG) {
@@ -523,14 +549,14 @@ index 5a4d2f3..aa6867b 100644
  			continue;
  		}
  		if (err) {
-@@ -194,6 +480,20 @@ static void cloud_thread(void)
+@@ -194,6 +506,20 @@ static void cloud_thread(void)
  				err = cloud_send_battery(msg->battery_percent);
  				cloud_request_result("battery data", err);
  				cloud_publish_done(CLOUD_BATTERY_DONE);
 +			} else if (msg->type == CLOUD_BUTTON_MESSAGE) {
 +				modem_check(true);
 +				k_mutex_lock(&modem_job, K_FOREVER);
-+				err = cloud_send_to_server(0);
++				err = cloud_send_to_server();
 +				k_mutex_unlock(&modem_job);
 +				cloud_request_result("message to our server", err);
 +				err = cloud_send_button_message();
@@ -538,23 +564,23 @@ index 5a4d2f3..aa6867b 100644
 +			} else if (msg->type == CLOUD_LOCATE_REQUEST) {
 +				modem_check(false);
 +				k_mutex_lock(&modem_job, K_FOREVER);
-+				err = cloud_send_to_server(msg->request_id);
++				err = cloud_answer_question(msg->request_id, msg->precise);
 +				k_mutex_unlock(&modem_job);
 +				cloud_request_result("location to our server", err);
  #if defined(CONFIG_APP_CLOUD_OBSERVABILITY)
  			} else if (msg->type == CLOUD_OBSERVABILITY_UPLOAD) {
  				err = cloud_send_observability();
 diff --git a/applications/93m1_at/src/modules/cloud/cloud.h b/applications/93m1_at/src/modules/cloud/cloud.h
-index 0e5962a..dd95f00 100644
+index 0e5962a..29ad0c1 100644
 --- a/applications/93m1_at/src/modules/cloud/cloud.h
 +++ b/applications/93m1_at/src/modules/cloud/cloud.h
-@@ -53,13 +53,35 @@ enum cloud_msg_type {
+@@ -53,13 +53,37 @@ enum cloud_msg_type {
  	 * unauthorized. It does not carry the outcome, which is logged by the module.
  	 */
  	CLOUD_OBSERVABILITY_DONE,
 +	/** Input: send CONFIG_APP_CLOUD_BUTTON_MESSAGE to nRF Cloud as a device message. */
 +	CLOUD_BUTTON_MESSAGE,
-+	/** Input: send the location as the answer to question @ref cloud_msg.request_id. */
++	/** Input: answer question @ref cloud_msg.request_id of our server with the location. */
 +	CLOUD_LOCATE_REQUEST,
  };
  
@@ -581,6 +607,8 @@ index 0e5962a..dd95f00 100644
  	int battery_percent;
 +	/** Number the server gave its question. Only used by @ref CLOUD_LOCATE_REQUEST. */
 +	uint32_t request_id;
++	/** Take time for a precise location. Only used by @ref CLOUD_LOCATE_REQUEST. */
++	bool precise;
  };
  
  #ifdef __cplusplus
@@ -948,16 +976,16 @@ index fdb7d12..5cdb9fb 100644
  	PSM_CMD,
 diff --git a/applications/93m1_at/src/modules/remote/remote.c b/applications/93m1_at/src/modules/remote/remote.c
 new file mode 100644
-index 0000000..6500961
+index 0000000..e0af0ea
 --- /dev/null
 +++ b/applications/93m1_at/src/modules/remote/remote.c
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,197 @@
 +/*
 + * Keeps one connection to our own server open, over which the server can ask where the board is.
 + *
 + * The connection runs over the PPP link and is plain HTTP. Nothing secret goes over it: the board
 + * first gives the server a random ticket over HTTPS (through the modem), opens the connection with
-+ * it, and then only receives lines such as "locate 123". The answer goes out over HTTPS again.
++ * it, and then only receives lines such as "precise 123". The answer goes out over HTTPS again.
 + */
 +
 +#include <stdlib.h>
@@ -1060,12 +1088,16 @@ index 0000000..6500961
 +	return err;
 +}
 +
-+static void ask_for_location(const char *id)
++static void ask_for_location(const char *id, bool precise)
 +{
-+	struct cloud_msg msg = { .type = CLOUD_LOCATE_REQUEST, .request_id = strtoul(id, NULL, 10) };
++	struct cloud_msg msg = {
++		.type = CLOUD_LOCATE_REQUEST,
++		.request_id = strtoul(id, NULL, 10),
++		.precise = precise,
++	};
 +	int err;
 +
-+	LOG_INF("The server asks for the location");
++	LOG_INF("The server asks for a %s location", precise ? "precise" : "rough");
 +	err = zbus_chan_pub(&cloud_chan, &msg, PUB_TIMEOUT);
 +	if (err) {
 +		LOG_ERR("zbus_chan_pub cloud_chan, error: %d", err);
@@ -1075,7 +1107,8 @@ index 0000000..6500961
 +/* Handles lines until the connection ends. Returns whether the server had accepted it. */
 +static bool handle_lines(int sock)
 +{
-+	static const char question[] = "locate ";
++	static const char rough[] = "rough ";
++	static const char precise[] = "precise ";
 +	bool accepted = false;
 +	char line[64];
 +	size_t len = 0;
@@ -1102,8 +1135,10 @@ index 0000000..6500961
 +			if (strcmp(line, "ready") == 0) {
 +				accepted = true;
 +				LOG_INF("Connected, the server can ask for the location");
-+			} else if (accepted && strncmp(line, question, strlen(question)) == 0) {
-+				ask_for_location(line + strlen(question));
++			} else if (accepted && strncmp(line, rough, strlen(rough)) == 0) {
++				ask_for_location(line + strlen(rough), false);
++			} else if (accepted && strncmp(line, precise, strlen(precise)) == 0) {
++				ask_for_location(line + strlen(precise), true);
 +			}
 +		}
 +	}

@@ -11,11 +11,6 @@ const TIMEOUT_MS = 15_000;
 
 const b64 = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
 
-function defaultText({ requested, location }) {
-  if (requested) return location ? 'The board is here. Tap to see where.' : 'The board could not find its location.';
-  return location ? 'Tap to see where.' : 'The button was pressed.';
-}
-
 export class Apns {
   constructor({ key, keyId, teamId, bundleId, hosts = HOSTS, tls = {} }) {
     Object.assign(this, { keyId, teamId, bundleId, hosts, tls });
@@ -41,7 +36,7 @@ export class Apns {
   /** Resolves to { ok, gone, status, reason }. `gone` means this phone should be forgotten. */
   send(device, message) {
     // The location itself is not in here: the app gets it from our own server.
-    const body = message.text || defaultText(message);
+    const body = message.text || (message.location ? 'Tap to see where.' : 'The button was pressed.');
     const payload = JSON.stringify({
       aps: { alert: { title: 'Button', body }, sound: 'default' },
       messageId: message.id,

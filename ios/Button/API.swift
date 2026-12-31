@@ -6,12 +6,14 @@ struct ButtonMessage: Decodable, Identifiable, Hashable {
         let longitude: Double
         /// The board is somewhere within this many meters.
         let accuracy: Double
+        /// Only on the live map. A message has its own time.
+        let at: Date?
     }
 
     let id: Int
     let text: String
     let location: Location?
-    /// Sent because the app asked for it, not because the button was pressed.
+    /// Older messages can be an answer to the app instead of a press of the button.
     let requested: Bool?
     let receivedAt: Date
 
@@ -22,20 +24,18 @@ struct ButtonMessage: Decodable, Identifiable, Hashable {
     }
 }
 
-struct LocateStatus: Decodable {
-    enum Status: String, Decodable { case none, waiting, answered, expired }
-
-    let status: Status
-    /// The message with the location, once the board has answered.
-    let messageId: Int?
+/// What the map shows. The server sends a new one with every change.
+struct BoardState: Decodable, Equatable {
+    let connected: Bool
+    let searching: Bool
+    /// Where the board was last seen.
+    let location: ButtonMessage.Location?
 }
 
 enum APIError: LocalizedError {
     case notSignedIn
     case wrongPassword
     case tooManyAttempts
-    case boardOffline
-    case boardSilent
     case server(Int)
 
     var errorDescription: String? {
@@ -43,8 +43,6 @@ enum APIError: LocalizedError {
         case .notSignedIn: "Please sign in again."
         case .wrongPassword: "That password isn't right."
         case .tooManyAttempts: "Too many attempts. Try again in 15 minutes."
-        case .boardOffline: "The board is off or has no connection."
-        case .boardSilent: "The board didn't answer. Try again."
         case .server(let status): "The server had a problem (\(status))."
         }
     }
@@ -72,17 +70,17 @@ struct API {
         return answer.messages
     }
 
-    /// Asks the board where it is. The answer comes later, see `locateStatus()`.
-    func locate() async throws -> LocateStatus {
-        do {
-            return try await send("POST", "api/locate")
-        } catch APIError.server(503) {
-            throw APIError.boardOffline
+    /// Follows the board until the task is cancelled or the connection ends. The server only
+    /// lets the board look for its location while this is open.
+    func follow(onChange: @MainActor (BoardState) -> Void) async throws {
+        var request = makeRequest("GET", "api/live")
+        request.timeoutInterval = 60 // the server sends something every 30 seconds
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        try check(response)
+        for try await line in bytes.lines where line.hasPrefix("data: ") {
+            let state = try Self.decoder.decode(BoardState.self, from: Data(line.dropFirst(6).utf8))
+            await onChange(state)
         }
-    }
-
-    func locateStatus() async throws -> LocateStatus {
-        try await send("GET", "api/locate")
     }
 
     func register(deviceToken: String) async throws {
@@ -105,25 +103,36 @@ struct API {
     private func send<Answer: Decodable>(
         _ method: String, _ path: String, body: [String: String]? = nil
     ) async throws -> Answer {
+        var request = makeRequest(method, path)
+        if let body {
+            request.httpBody = try JSONEncoder().encode(body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try check(response)
+        return try Self.decoder.decode(Answer.self, from: data)
+    }
+
+    private func makeRequest(_ method: String, _ path: String) -> URLRequest {
         var request = URLRequest(url: Self.baseURL.appending(path: path))
         request.httpMethod = method
         request.timeoutInterval = 15
         if let token {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
-        if let body {
-            request.httpBody = try JSONEncoder().encode(body)
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
+        return request
+    }
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+    private func check(_ response: URLResponse) throws {
         switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
-        case 200: break
+        case 200: return
         case 401: throw APIError.notSignedIn
         case 429: throw APIError.tooManyAttempts
         case let status: throw APIError.server(status)
         }
+    }
 
+    private static let decoder: JSONDecoder = {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { decoder in
             // The server sends 2026-12-31T17:57:19.123Z, which .iso8601 does not accept.
@@ -131,6 +140,6 @@ struct API {
             let style = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
             return try style.parse(text)
         }
-        return try decoder.decode(Answer.self, from: data)
-    }
+        return decoder
+    }()
 }

@@ -38,11 +38,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         Task { @MainActor in AppModel.shared.errorText = error.localizedDescription }
     }
 
-    /// The app is open while a message arrives: show its map at once, with the notification on top.
+    /// The app is open while a message arrives. The live map moves by itself.
     func userNotificationCenter(
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        await openMessage(of: notification)
+        if await AppModel.shared.tab == .messages {
+            await openMessage(of: notification)
+        } else {
+            await AppModel.shared.refresh()
+        }
         return [.banner, .list, .sound]
     }
 

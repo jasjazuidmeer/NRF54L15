@@ -27,12 +27,22 @@ export class Store {
     renameSync(tmp, this.file);
   }
 
-  addMessage({ text = '', location = null, requested = false }, now = new Date()) {
-    const message = { id: this.data.nextId++, text, location, requested, receivedAt: now.toISOString() };
+  addMessage({ text = '', location = null }, now = new Date()) {
+    const message = { id: this.data.nextId++, text, location, receivedAt: now.toISOString() };
     this.data.messages.push(message);
     this.data.messages = this.data.messages.slice(-MAX_MESSAGES);
     this.save();
     return message;
+  }
+
+  /** Where the board was last seen, by a search for the map or by a press of the button. */
+  get lastLocation() {
+    return this.data.lastLocation ?? null;
+  }
+
+  setLastLocation(location, now = new Date()) {
+    this.data.lastLocation = { ...location, at: now.toISOString() };
+    this.save();
   }
 
   latestMessages(limit) {

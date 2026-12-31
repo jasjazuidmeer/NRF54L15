@@ -4,12 +4,16 @@ import UserNotifications
 @MainActor
 @Observable
 final class AppModel {
+    enum Tab { case map, messages }
+
     static let shared = AppModel()
 
     private(set) var isSignedIn = Keychain.token != nil
     private(set) var messages: [ButtonMessage] = []
     private(set) var notificationsAllowed = true
-    private(set) var isLocating = false
+    private(set) var board: BoardState?
+    private(set) var followError: String?
+    var tab = Tab.map
     var errorText: String?
     /// The messages opened on top of the list, so at most one.
     var path: [ButtonMessage] = []
@@ -54,27 +58,25 @@ final class AppModel {
     /// Loads the messages and opens the one a notification is about, with its map.
     func open(messageID: Int) async {
         await refresh()
-        if let message = messages.first(where: { $0.id == messageID }) { path = [message] }
+        guard let message = messages.first(where: { $0.id == messageID }) else { return }
+        tab = .messages
+        path = [message]
     }
 
-    /// Asks the board where it is, waits for the answer and opens it on the map.
-    func locate() async {
-        guard isSignedIn, !isLocating else { return }
-        isLocating = true
-        defer { isLocating = false }
-        errorText = nil
-        do {
-            var status = try await api.locate()
-            while status.status == .waiting {
-                try await Task.sleep(for: .seconds(2))
-                status = try await api.locateStatus()
+    /// Keeps the map up to date until the task is cancelled, and reconnects when needed.
+    func follow() async {
+        while isSignedIn && !Task.isCancelled {
+            do {
+                try await api.follow { state in
+                    board = state
+                    followError = nil
+                }
+            } catch {
+                if Task.isCancelled { return }
+                if case APIError.notSignedIn = error { return forgetSession() }
+                followError = error.localizedDescription
             }
-            guard status.status == .answered, let id = status.messageId else {
-                throw APIError.boardSilent
-            }
-            await open(messageID: id)
-        } catch {
-            handle(error)
+            try? await Task.sleep(for: .seconds(2))
         }
     }
 
@@ -104,5 +106,7 @@ final class AppModel {
         isSignedIn = false
         messages = []
         path = []
+        board = nil
+        tab = .map
     }
 }

@@ -9,6 +9,7 @@ import { generateKeyPairSync, verify } from 'node:crypto';
 import { Store } from '../src/store.js';
 import { Apns } from '../src/apns.js';
 import { BoardLink } from '../src/board.js';
+import { Live } from '../src/live.js';
 import { createApp } from '../src/server.js';
 import { hashPassword } from '../src/auth.js';
 
@@ -17,7 +18,7 @@ const PHONE = 'ab'.repeat(32);
 const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
 const passwordHash = hashPassword('correct horse battery');
 
-let time, board, dir, store, server, url, apple, pushes, answer, logs;
+let board, live, dir, store, server, url, apple, pushes, answer, logs;
 
 before(async () => {
   apple = http2.createServer(); // stands in for Apple's push service
@@ -49,9 +50,9 @@ beforeEach(async () => {
     keyId: 'KEY1234567', teamId: 'TEAM123456', bundleId: 'eu.example.button',
     hosts: { production: host, sandbox: host },
   });
-  time = Date.now();
-  board = new BoardLink({ now: () => time, keepaliveMs: 50 });
-  server = createApp({ store, board, boardToken: BOARD, push, log: (l) => logs.push(l) });
+  board = new BoardLink({ keepaliveMs: 50 });
+  live = new Live();
+  server = createApp({ store, board, live, tracking: { intervalMs: 80, answerMs: 150 }, boardToken: BOARD, push, log: (l) => logs.push(l) });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   url = `http://127.0.0.1:${server.address().port}`;
@@ -121,60 +122,114 @@ const connectBoard = async () => {
   return link;
 };
 
-test('the app asks the board where it is and gets the answer once', async () => {
+/** Opens the map like the app does. */
+const openMap = async (session) => {
+  const abort = new AbortController();
+  const res = await fetch(`${url}/api/live`, { headers: { authorization: `Bearer ${session}` }, signal: abort.signal });
+  assert.equal(res.status, 200);
+  const map = { states: [], closed: false, close: () => abort.abort() };
+  let text = '';
+  (async () => {
+    for await (const c of res.body) {
+      text += Buffer.from(c).toString();
+      map.states = text.split('\n\n').slice(0, -1).filter((e) => e.startsWith('data: ')).map((e) => JSON.parse(e.slice(6)));
+    }
+  })().catch(() => {}).finally(() => (map.closed = true));
+  await until(() => map.states.length > 0);
+  return map;
+};
+const questions = (link) => [...link.received.matchAll(/^(rough|precise) (\d+)$/gm)].map((m) => ({ kind: m[1], id: Number(m[2]) }));
+const reply = (id, location) => call('POST', '/api/location', { token: BOARD, id, location });
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+const rough = { latitude: 51.5, longitude: -0.1, accuracy: 900 };
+const precise = { latitude: 51.51, longitude: -0.12, accuracy: 15 };
+
+test('an open map gets a rough, then precise locations, until it is closed', async () => {
   const session = await signIn();
   await call('PUT', '/api/device', { token: PHONE, environment: 'sandbox' }, session);
   const link = await connectBoard();
-  const asked = await call('POST', '/api/locate', undefined, session);
-  assert.equal(asked.body.status, 'waiting');
-  const { id } = asked.body;
-  assert.equal((await call('POST', '/api/locate', undefined, session)).body.id, id); // no second question
-  await until(() => link.received.includes(`locate ${id}\n`));
-  assert.equal(link.received.split('locate').length, 2);
-
-  const location = { latitude: 51.5, longitude: -0.12, accuracy: 20 };
-  for (let i = 0; i < 2; i++) assert.equal((await call('POST', '/api/messages', { token: BOARD, requestId: id, location })).status, 200);
-  await call('POST', '/api/messages', { token: BOARD, requestId: 5, location }); // never asked
-  const { messages } = (await call('GET', '/api/messages', undefined, session)).body;
-  assert.equal(messages.length, 1);
-  assert.equal(messages[0].requested, true);
-  assert.deepEqual((await call('GET', '/api/locate', undefined, session)).body, { id, status: 'answered', messageId: messages[0].id });
-  await until(() => pushes.length === 1);
-  assert.match(pushes[0].body.aps.alert.body, /board is here/);
-  assert.ok((await call('POST', '/api/locate', undefined, session)).body.id > id);
+  await pause(60);
+  assert.equal(questions(link).length, 0); // nobody is looking
+  const map = await openMap(session);
+  await until(() => questions(link).length === 1);
+  assert.equal(questions(link)[0].kind, 'rough');
+  await reply(questions(link)[0].id, rough);
+  await until(() => questions(link).length === 2);
+  assert.equal(questions(link)[1].kind, 'precise');
+  await until(() => map.states.at(-1).location?.accuracy === 900);
+  assert.equal(map.states.at(-1).searching, true);
+  await reply(questions(link)[1].id, precise);
+  await until(() => map.states.at(-1).location.accuracy === 15 && !map.states.at(-1).searching);
+  await until(() => questions(link).length === 3); // follows on by itself
+  assert.equal(questions(link)[2].kind, 'precise');
+  await reply(questions(link)[2].id, null); // nothing found: keep what we have
+  await until(() => questions(link).length === 4);
+  assert.equal(map.states.at(-1).location.accuracy, 15);
+  map.close();
+  await until(() => !live.isWatched);
+  await reply(questions(link)[3].id, precise);
+  await pause(120);
+  assert.equal(questions(link).length, 4);
+  // No messages and no notifications come from this.
+  assert.equal(store.data.messages.length, 0);
+  assert.equal(pushes.length, 0);
+  // Opening it again soon needs no rough location.
+  await openMap(session);
+  await until(() => questions(link).length === 5);
+  assert.equal(questions(link)[4].kind, 'precise');
 });
 
-test('the app hears that the board is off or does not answer', async () => {
+test('two open maps cost no more than one', async () => {
   const session = await signIn();
-  assert.equal((await call('POST', '/api/locate', undefined, session)).status, 503);
-  assert.equal((await call('GET', '/api/locate', undefined, session)).body.status, 'none');
-  await connectBoard();
-  await call('POST', '/api/locate', undefined, session);
-  time += 3 * 60_000;
-  assert.equal((await call('GET', '/api/locate', undefined, session)).body.status, 'expired');
+  const link = await connectBoard();
+  const maps = [await openMap(session), await openMap(session)];
+  await reply(questions(link)[0].id, rough);
+  await until(() => maps.every((m) => m.states.at(-1).location?.accuracy === 900));
+  assert.equal(questions(link).length, 2);
+  maps[0].close();
+  await until(() => maps[0].closed);
+  await reply(questions(link)[1].id, precise);
+  await until(() => questions(link).length === 3);
 });
 
-test('a board that reconnects gets the open question again and replaces its old connection', async () => {
+test('the map shows that the board is off, comes back or does not answer', async () => {
   const session = await signIn();
-  const old = await connectBoard();
-  const { id } = (await call('POST', '/api/locate', undefined, session)).body;
-  const fresh = await connectBoard();
-  await until(() => old.closed && fresh.received.includes(`locate ${id}\n`));
-  await until(() => fresh.received.endsWith('\n\n')); // keepalive
-  assert.equal((await call('POST', '/api/locate', undefined, session)).status, 200); // still connected
+  const map = await openMap(session);
+  assert.deepEqual(map.states[0], { connected: false, searching: false, location: null });
+  const link = await connectBoard();
+  await until(() => questions(link).length === 1 && map.states.at(-1).connected);
+  const again = await connectBoard(); // restarted in the middle of a question
+  await until(() => link.closed && questions(again).length === 1);
+  await until(() => questions(again).length >= 3); // no answers: goes on after a while
+  await until(() => again.received.includes('\n\n')); // keepalive
 });
 
-test('only the board can wait for questions and only the app can ask them', async () => {
+test('pressing the button also moves the board on the map', async () => {
+  const session = await signIn();
+  const map = await openMap(session);
+  await call('POST', '/api/messages', { token: BOARD, location: precise });
+  await until(() => map.states.at(-1).location?.accuracy === 15);
+  assert.ok(Date.now() - Date.parse(new Store(store.file).lastLocation.at) < 5000);
+});
+
+test('only the board can answer and only the app can follow it', async () => {
   assert.equal((await call('POST', '/api/board/ticket', { token: 'wrong', ticket: TICKET })).status, 401);
   assert.equal((await call('POST', '/api/board/ticket', { token: BOARD, ticket: 'short' })).status, 400);
   assert.equal((await call('GET', '/api/board/wait', undefined, TICKET)).status, 401);
   await connectBoard();
   assert.equal((await call('GET', '/api/board/wait', undefined, TICKET)).status, 401); // works once
-  assert.equal((await call('POST', '/api/locate')).status, 401);
-  assert.equal((await call('POST', '/api/locate', undefined, BOARD)).status, 401);
+  board.ticketMs = 0;
   await call('POST', '/api/board/ticket', { token: BOARD, ticket: TICKET });
-  time += 2 * 60_000;
   assert.equal((await call('GET', '/api/board/wait', undefined, TICKET)).status, 401); // too late
+  assert.equal((await call('POST', '/api/location', { token: 'wrong', id: 1, location: precise })).status, 401);
+  assert.equal((await call('POST', '/api/location', { token: BOARD, id: 'x', location: precise })).status, 400);
+  assert.equal((await call('POST', '/api/location', { token: BOARD, id: 1, location: {} })).status, 400);
+  assert.equal((await call('GET', '/api/live')).status, 401);
+  assert.equal((await call('GET', '/api/live', undefined, BOARD)).status, 401);
+  const session = await signIn();
+  const map = await openMap(session);
+  await call('POST', '/api/logout', undefined, session);
+  await until(() => map.closed);
 });
 
 test('messages are listed newest first and survive a restart', async () => {

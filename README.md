@@ -17,9 +17,9 @@ All bodies are JSON. A wrong secret gives 401. Five wrong ones from one address 
 | board | `POST /api/messages` | see below | `{"ok": true, "id": 1}` |
 | app | `POST /api/login` | `{"password": "..."}` | `{"token": "<session>"}` |
 | app | `PUT /api/device` | `{"token": "<hex device token>", "environment": "sandbox"}` or `"production"` | `{"ok": true}` |
-| app | `GET /api/messages` | | `{"messages": [{"id", "text", "location", "requested", "receivedAt"}]}`, newest first |
-| app | `POST /api/locate` | | asks the board where it is: `{"id", "status": "waiting"}`, or 503 when the board is not connected |
-| app | `GET /api/locate` | | the last question: `status` is `none`, `waiting`, `answered` (with `messageId`) or `expired` (after 3 minutes) |
+| app | `GET /api/messages` | | `{"messages": [{"id", "text", "location", "receivedAt"}]}`, newest first |
+| app | `GET /api/live` | | stays open while the map is on screen, see below |
+| board | `POST /api/location` | `{"token", "id", "location"}`, without `location` when nothing was found | `{"ok": true}` |
 | board | `POST /api/board/ticket` | `{"token": "<board token>", "ticket": "<32 hex digits>"}` | `{"ok": true}` |
 | board | `GET /api/board/wait` | `Authorization: Bearer <ticket>` | stays open, see below |
 | app | `POST /api/logout` | | `{"ok": true}` |
@@ -39,17 +39,27 @@ A message from the board:
 `location` of `null` when the board left it out. The notification itself does not hold the location,
 so Apple's push service never sees it. The app loads it from our server and shows the map.
 
-### Asking the board where it is
+### Following the board on the map
+
+`GET /api/live` sends server-sent events with what the map shows, right away and after every change:
+
+    data: {"connected": true, "searching": true, "location": {"latitude", "longitude", "accuracy", "at"}}
+
+As long as at least one app keeps it open, the server asks the board for its location: first a rough
+one from the cell tower (unless the last one is less than 2 minutes old), then precise ones from
+Wi-Fi networks, with 30 seconds rest in between. When the map is closed the questions stop, because
+every search costs mobile data. These locations are not messages and give no notifications.
 
 The server cannot reach a board on a mobile network, so the board opens a connection and keeps it
-open. The server sends `ready`, an empty line every 4 minutes and, when the app asks, `locate <id>`.
-The board looks for its location and posts a message with `"requestId": <id>` instead of a text.
+open. Over it the server sends `ready`, an empty line every 4 minutes, and `rough <id>` or
+`precise <id>`. The board answers with `POST /api/location`.
 
-This connection is plain HTTP on port 80, since the board has no room for a second TLS stack. Nothing
+That connection is plain HTTP on port 80, since the board has no room for a second TLS stack. Nothing
 secret goes over it: the board first sends a random ticket over HTTPS, which opens the connection
 once. Someone who can listen in between could see or block a question, but not get the location.
 
-To test it without the app, run `docker kill --signal=USR2 messenger` on the server.
+To test it without the app, run `docker kill --signal=USR2 messenger` on the server. That acts as an
+open map for 2 minutes and writes the events to the log, without coordinates.
 
 Apps installed from Xcode (Debug) use Apple's `sandbox`, TestFlight and App Store use `production`.
 

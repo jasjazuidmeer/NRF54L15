@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { Store } from './store.js';
 import { Apns } from './apns.js';
 import { createApp } from './server.js';
-import { BoardLink } from './board.js';
+import { Live } from './live.js';
 
 const env = process.env;
 let push = null;
@@ -17,9 +17,9 @@ if (env.APNS_KEY_FILE) {
 
 const port = Number(env.PORT ?? 8095);
 const host = env.HOST ?? '127.0.0.1';
-const board = new BoardLink();
+const live = new Live();
 const server = createApp({
-  board,
+  live,
   store: new Store(env.DATA_FILE ?? 'data/button.json'),
   boardToken: env.BOARD_TOKEN,
   push,
@@ -33,5 +33,10 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     server.closeAllConnections(); // the board's connection would stay open otherwise
   });
 }
-// For testing without the app: docker kill --signal=USR2 messenger
-process.on('SIGUSR2', () => console.log('asking the board:', board.locate() ?? 'not connected'));
+// Follows the board for two minutes without the app: docker kill --signal=USR2 messenger
+process.on('SIGUSR2', () => {
+  live.pretend(2 * 60_000, (line) => {
+    // Coordinates do not belong in the log.
+    console.log('test:', line.trim().replace(/"(latitude|longitude)":[^,]*,/g, ''));
+  });
+});

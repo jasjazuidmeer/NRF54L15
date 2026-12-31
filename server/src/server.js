@@ -1,5 +1,7 @@
 import http from 'node:http';
 import { BoardLink } from './board.js';
+import { Live } from './live.js';
+import { Tracker } from './tracker.js';
 import { newToken, sha256, checkPassword, sameSecret, FailureLimit } from './auth.js';
 
 const MAX_BODY = 4096;
@@ -48,10 +50,13 @@ const bearer = (req) => /^Bearer (.+)$/i.exec(req.headers.authorization ?? '')?.
  * @param boardToken secret of the board; it can only send
  * @param push    { send(device, message) } or null while Apple's key is not set up
  * @param board   the open connection to the board
+ * @param live    the open connections to apps that show the map
+ * @param tracking times for the tracker, see tracker.js
  */
-export function createApp({ store, boardToken, push, board = new BoardLink(), log = console.log }) {
+export function createApp({ store, boardToken, push, board = new BoardLink(), live = new Live(), tracking = {}, log = console.log }) {
   if (!boardToken || boardToken.length < 20) throw new Error('BOARD_TOKEN is missing or too short');
   const limit = new FailureLimit();
+  const tracker = new Tracker({ board, live, store, ...tracking });
 
   async function notify(message) {
     const devices = store.devices();
@@ -87,20 +92,26 @@ export function createApp({ store, boardToken, push, board = new BoardLink(), lo
 
     // From the board. The token is in the body, because that is the simplest for the modem.
     'POST /api/messages': async (req) => {
-      const { token, text = '', location, requestId } = await readJson(req);
+      const { token, text = '', location: sent } = await readJson(req);
       guardFailures(req, () => typeof token === 'string' && sameSecret(token, boardToken));
       if (typeof text !== 'string') throw new HttpError(400, 'text must be a string');
-      const requested = requestId !== undefined;
-      // The board repeats an answer when it missed our reply. Once is enough.
-      if (requested && !board.isWaitingFor(requestId)) return { ok: true };
+      const location = readLocation(sent);
       const message = store.addMessage({
         text: text.trim().slice(0, MAX_TEXT),
-        location: readLocation(location),
-        requested,
+        location,
       });
-      if (requested) board.answered(message.id);
+      if (location) tracker.answer(null, location);
       notify(message).catch((err) => log(`message ${message.id}: ${err.message}`));
       return { ok: true, id: message.id };
+    },
+
+    // The answer of the board to a question of the tracker.
+    'POST /api/location': async (req) => {
+      const { token, id, location } = await readJson(req);
+      guardFailures(req, () => typeof token === 'string' && sameSecret(token, boardToken));
+      if (!Number.isSafeInteger(id)) throw new HttpError(400, 'id must be a number');
+      tracker.answer(id, readLocation(location));
+      return { ok: true };
     },
 
     'POST /api/board/ticket': async (req) => {
@@ -115,23 +126,17 @@ export function createApp({ store, boardToken, push, board = new BoardLink(), lo
 
     'GET /api/board/wait': async (req, res) => {
       if (!board.useTicket(bearer(req))) throw new HttpError(401, 'wrong ticket');
-      board.connect(res);
       log('board connected');
+      board.connect(res);
       res.on('close', () => log('board connection closed'));
       return STREAMING;
     },
 
-    // The app asks where the board is, and then looks here until there is an answer.
-    'POST /api/locate': async (req) => {
-      requireSession(req);
-      const status = board.locate();
-      if (!status) throw new HttpError(503, 'the board is not connected');
-      return status;
-    },
-
-    'GET /api/locate': async (req) => {
-      requireSession(req);
-      return board.status();
+    // The app keeps this open while it shows the map. The board is only followed as long as it is.
+    'GET /api/live': async (req, res) => {
+      const { tokenHash } = requireSession(req);
+      live.connect(res, tokenHash);
+      return STREAMING;
     },
 
     'POST /api/login': async (req) => {
@@ -148,6 +153,7 @@ export function createApp({ store, boardToken, push, board = new BoardLink(), lo
     'POST /api/logout': async (req) => {
       requireSession(req);
       store.removeSession(sha256(bearer(req)));
+      live.disconnect(sha256(bearer(req)));
       return { ok: true };
     },
 
