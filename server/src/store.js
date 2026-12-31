@@ -27,8 +27,8 @@ export class Store {
     renameSync(tmp, this.file);
   }
 
-  addMessage(text, now = new Date()) {
-    const message = { id: this.data.nextId++, text, receivedAt: now.toISOString() };
+  addMessage({ text = '', location = null }, now = new Date()) {
+    const message = { id: this.data.nextId++, text, location, receivedAt: now.toISOString() };
     this.data.messages.push(message);
     this.data.messages = this.data.messages.slice(-MAX_MESSAGES);
     this.save();

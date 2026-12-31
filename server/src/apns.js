@@ -35,8 +35,10 @@ export class Apns {
 
   /** Resolves to { ok, gone, status, reason }. `gone` means this phone should be forgotten. */
   send(device, message) {
+    // The location itself is not in here: the app gets it from our own server.
+    const body = message.text || (message.location ? 'Tap to see where.' : 'The button was pressed.');
     const payload = JSON.stringify({
-      aps: { alert: { title: 'Button', body: message.text }, sound: 'default' },
+      aps: { alert: { title: 'Button', body }, sound: 'default' },
       messageId: message.id,
     });
     return new Promise((resolve) => {
@@ -62,15 +64,15 @@ export class Apns {
         'content-type': 'application/json',
       });
       let status = 0;
-      let body = '';
+      let answer = '';
       req.setEncoding('utf8');
       req.on('response', (headers) => (status = headers[':status']));
-      req.on('data', (chunk) => (body += chunk));
+      req.on('data', (chunk) => (answer += chunk));
       req.on('error', (err) => finish({ reason: err.message }));
       req.on('end', () => {
         let reason = '';
         try {
-          reason = JSON.parse(body).reason ?? '';
+          reason = JSON.parse(answer).reason ?? '';
         } catch {
           // A successful answer has no body.
         }

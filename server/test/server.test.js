@@ -89,6 +89,22 @@ test('a board message reaches the phone through a correctly signed push', async 
   assert.equal(JSON.parse(Buffer.from(p, 'base64url')).iss, 'TEAM123456');
 });
 
+test('a message can carry a location, a text, both or neither', async () => {
+  const session = await signIn();
+  await call('PUT', '/api/device', { token: PHONE, environment: 'sandbox' }, session);
+  const location = { latitude: 51.5, longitude: -0.12, accuracy: 100 };
+  for (const [i, message] of [{ location: { ...location, extra: 'x' }, text: ' hi ' }, { location }, { text: 'hi', location: null }, {}].entries()) {
+    assert.equal((await call('POST', '/api/messages', { token: BOARD, ...message })).status, 200);
+    await until(() => logs.length === i + 1);
+  }
+  const { body } = await call('GET', '/api/messages', undefined, session);
+  assert.deepEqual(body.messages.map(({ text, location }) => ({ text, location })).reverse(), [
+    { text: 'hi', location }, { text: '', location }, { text: 'hi', location: null }, { text: '', location: null }]);
+  assert.deepEqual(pushes.map((p) => p.body.aps.alert.body),
+    ['hi', 'Tap to see where.', 'hi', 'The button was pressed.']);
+  assert.ok(!JSON.stringify(pushes.map((p) => p.body)).includes('51.5')); // Apple does not get the location
+});
+
 test('messages are listed newest first and survive a restart', async () => {
   await call('POST', '/api/messages', { token: BOARD, text: 'one' });
   await call('POST', '/api/messages', { token: BOARD, text: 'two' });
@@ -130,7 +146,12 @@ test('guessing is blocked after five failures', async () => {
 test('bad input gets a clear answer and does not crash the server', async () => {
   assert.equal((await call('POST', '/api/messages', 'not json')).status, 400);
   assert.equal((await call('POST', '/api/messages', 'null')).status, 400);
-  assert.equal((await call('POST', '/api/messages', { token: BOARD, text: '  ' })).status, 400);
+  assert.equal((await call('POST', '/api/messages', { token: BOARD, text: 5 })).status, 400);
+  for (const location of ['here', {}, { latitude: 91, longitude: 0, accuracy: 1 }, { latitude: 0, longitude: 181, accuracy: 1 },
+    { latitude: '1', longitude: 0, accuracy: 1 }, { latitude: 1, longitude: 0, accuracy: -1 }, { latitude: 1, longitude: 0 }]) {
+    assert.equal((await call('POST', '/api/messages', { token: BOARD, location })).status, 400);
+  }
+  assert.equal(store.data.messages.length, 0);
   assert.equal((await call('POST', '/api/messages', 'x'.repeat(5000))).status, 413);
   assert.equal((await call('GET', '/nope')).status, 404);
   const session = await signIn();

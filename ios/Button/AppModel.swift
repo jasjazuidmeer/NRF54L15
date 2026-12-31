@@ -10,6 +10,8 @@ final class AppModel {
     private(set) var messages: [ButtonMessage] = []
     private(set) var notificationsAllowed = true
     var errorText: String?
+    /// The messages opened on top of the list, so at most one.
+    var path: [ButtonMessage] = []
 
     private var api: API { API(token: Keychain.token) }
 
@@ -48,6 +50,12 @@ final class AppModel {
         }
     }
 
+    /// Loads the messages and opens the one a notification is about, with its map.
+    func open(messageID: Int) async {
+        await refresh()
+        if let message = messages.first(where: { $0.id == messageID }) { path = [message] }
+    }
+
     func register(deviceToken: Data) async {
         guard isSignedIn else { return }
         do {
@@ -73,5 +81,6 @@ final class AppModel {
         Keychain.token = nil
         isSignedIn = false
         messages = []
+        path = []
     }
 }

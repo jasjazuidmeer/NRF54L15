@@ -1,7 +1,7 @@
 # Button: server and iPhone app
 
-Button 2 on the nRF93M1 board sends a text over 4G to our own server. The server stores it and
-sends a notification to the iPhone through Apple's push service (APNs).
+Button 2 on the nRF93M1 board sends its location and an optional text over 4G to our own server.
+The server stores it and sends a notification to the iPhone through Apple's push service (APNs).
 
     board --HTTPS--> messenger.as4.nl --HTTPS--> Apple --> iPhone app
 
@@ -14,14 +14,27 @@ All bodies are JSON. A wrong secret gives 401. Five wrong ones from one address 
 
 | Who | Request | Body | Answer |
 | --- | --- | --- | --- |
-| board | `POST /api/messages` | `{"token": "<board token>", "text": "Hello"}` | `{"ok": true, "id": 1}` |
+| board | `POST /api/messages` | see below | `{"ok": true, "id": 1}` |
 | app | `POST /api/login` | `{"password": "..."}` | `{"token": "<session>"}` |
 | app | `PUT /api/device` | `{"token": "<hex device token>", "environment": "sandbox"}` or `"production"` | `{"ok": true}` |
-| app | `GET /api/messages` | | `{"messages": [{"id", "text", "receivedAt"}]}`, newest first |
+| app | `GET /api/messages` | | `{"messages": [{"id", "text", "location", "receivedAt"}]}`, newest first |
 | app | `POST /api/logout` | | `{"ok": true}` |
 | anyone | `GET /health` | | `{"ok": true}` |
 
 The app sends `Authorization: Bearer <session>` after signing in. The board token can only send.
+
+A message from the board:
+
+    {
+      "token": "<board token>",
+      "text": "Hello",
+      "location": { "latitude": 51.5, "longitude": -0.12, "accuracy": 100 }
+    }
+
+`text` and `location` are both optional. `accuracy` is in meters. The app gets an empty `text` or a
+`location` of `null` when the board left it out. The notification itself does not hold the location,
+so Apple's push service never sees it. The app loads it from our server and shows the map.
+
 Apps installed from Xcode (Debug) use Apple's `sandbox`, TestFlight and App Store use `production`.
 
 ## Server settings (environment variables)

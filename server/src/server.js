@@ -29,6 +29,16 @@ async function readJson(req) {
   return body;
 }
 
+/** Checks what the board sent. Returns null when the board found no location. */
+function readLocation(location) {
+  if (location === undefined || location === null) return null;
+  const { latitude, longitude, accuracy } = location;
+  if (!Number.isFinite(latitude) || Math.abs(latitude) > 90) throw new HttpError(400, 'latitude is wrong');
+  if (!Number.isFinite(longitude) || Math.abs(longitude) > 180) throw new HttpError(400, 'longitude is wrong');
+  if (!Number.isFinite(accuracy) || accuracy < 0) throw new HttpError(400, 'accuracy is wrong');
+  return { latitude, longitude, accuracy };
+}
+
 const bearer = (req) => /^Bearer (.+)$/i.exec(req.headers.authorization ?? '')?.[1] ?? '';
 
 /**
@@ -74,10 +84,13 @@ export function createApp({ store, boardToken, push, log = console.log }) {
 
     // From the board. The token is in the body, because that is the simplest for the modem.
     'POST /api/messages': async (req) => {
-      const { token, text } = await readJson(req);
+      const { token, text = '', location } = await readJson(req);
       guardFailures(req, () => typeof token === 'string' && sameSecret(token, boardToken));
-      if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'text is missing');
-      const message = store.addMessage(text.trim().slice(0, MAX_TEXT));
+      if (typeof text !== 'string') throw new HttpError(400, 'text must be a string');
+      const message = store.addMessage({
+        text: text.trim().slice(0, MAX_TEXT),
+        location: readLocation(location),
+      });
       notify(message).catch((err) => log(`message ${message.id}: ${err.message}`));
       return { ok: true, id: message.id };
     },

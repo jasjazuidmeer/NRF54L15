@@ -1,9 +1,20 @@
 import Foundation
 
-struct ButtonMessage: Decodable, Identifiable, Equatable {
+struct ButtonMessage: Decodable, Identifiable, Hashable {
+    struct Location: Decodable, Hashable {
+        let latitude: Double
+        let longitude: Double
+        /// The board is somewhere within this many meters.
+        let accuracy: Double
+    }
+
     let id: Int
     let text: String
+    let location: Location?
     let receivedAt: Date
+
+    /// The text is optional, so there is always something to show.
+    var title: String { text.isEmpty ? "Button pressed" : text }
 }
 
 enum APIError: LocalizedError {

@@ -38,11 +38,23 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         Task { @MainActor in AppModel.shared.errorText = error.localizedDescription }
     }
 
-    /// Shows the notification while the app is open too, and updates the list.
+    /// The app is open while a message arrives: show its map at once, with the notification on top.
     func userNotificationCenter(
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        await AppModel.shared.refresh()
+        await openMessage(of: notification)
         return [.banner, .list, .sound]
+    }
+
+    /// The notification was tapped.
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
+    ) async {
+        await openMessage(of: response.notification)
+    }
+
+    private func openMessage(of notification: UNNotification) async {
+        guard let id = notification.request.content.userInfo["messageId"] as? Int else { return }
+        await AppModel.shared.open(messageID: id)
     }
 }

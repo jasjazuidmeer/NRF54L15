@@ -1,3 +1,4 @@
+import MapKit
 import SwiftUI
 
 struct ContentView: View {
@@ -45,7 +46,8 @@ private struct MessageList: View {
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        NavigationStack {
+        @Bindable var model = model
+        NavigationStack(path: $model.path) {
             List {
                 if let error = model.errorText {
                     Text(error).foregroundStyle(.red)
@@ -58,11 +60,16 @@ private struct MessageList: View {
                     }
                 }
                 ForEach(model.messages) { message in
-                    VStack(alignment: .leading) {
-                        Text(message.text)
-                        Text(message.receivedAt, format: .dateTime.day().month().hour().minute().second())
+                    NavigationLink(value: message) {
+                        VStack(alignment: .leading) {
+                            Text(message.title)
+                            HStack {
+                                MessageTime(message: message)
+                                if message.location != nil { Image(systemName: "mappin.and.ellipse") }
+                            }
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -75,9 +82,77 @@ private struct MessageList: View {
             }
             .refreshable { await model.refresh() }
             .navigationTitle("Button")
+            .navigationDestination(for: ButtonMessage.self) { MessageDetail(message: $0).id($0.id) }
             .toolbar {
                 Button("Sign out") { Task { await model.signOut() } }
             }
+        }
+    }
+}
+
+private struct MessageTime: View {
+    let message: ButtonMessage
+
+    var body: some View {
+        Text(message.receivedAt, format: .dateTime.day().month().hour().minute().second())
+    }
+}
+
+/// One message with the place it was sent from.
+private struct MessageDetail: View {
+    let message: ButtonMessage
+
+    var body: some View {
+        Group {
+            if let location = message.location {
+                LocationMap(title: message.title, location: location)
+            } else {
+                ContentUnavailableView(
+                    "No location", systemImage: "mappin.slash",
+                    description: Text("The board could not find out where it was."))
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            VStack {
+                Text(message.title).font(.headline)
+                MessageTime(message: message)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                if let location = message.location {
+                    Text("Within about \(Int(location.accuracy.rounded())) m")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding()
+            .background(.regularMaterial)
+        }
+        .navigationTitle("Message")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct LocationMap: View {
+    let title: String
+    let location: ButtonMessage.Location
+
+    private var center: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: location.latitude, longitude: location.longitude)
+    }
+
+    /// Wide enough to see the whole circle, but never closer than a few streets.
+    private var region: MKCoordinateRegion {
+        let span = max(location.accuracy * 3, 500)
+        return MKCoordinateRegion(center: center, latitudinalMeters: span, longitudinalMeters: span)
+    }
+
+    var body: some View {
+        Map(initialPosition: .region(region)) {
+            MapCircle(center: center, radius: location.accuracy)
+                .foregroundStyle(.blue.opacity(0.15))
+                .stroke(.blue, lineWidth: 1)
+            Marker(title, coordinate: center)
         }
     }
 }
